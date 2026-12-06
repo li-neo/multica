@@ -133,6 +133,12 @@ var routeParamsOutsideProjects = map[string]outsideProjectParam{
 	"groups/{conversationId}":        {why: "a DingTalk group"},
 	"install/{sessionId}":            {why: "an integration install session"},
 	"logins/{loginId}":               {why: "a Weixin login session"},
+
+	// A verification is a short-lived, workspace-level command probe record;
+	// it cannot name an object inside a project.
+	"runtime-profile-verifications/{verificationId}": {
+		why: "a short-lived workspace-level command probe record; it cannot name an object inside a project",
+	},
 }
 
 // routePrefixesNotProbed are route trees a member session cannot probe, each

@@ -5169,6 +5169,24 @@ export const RuntimeProfileSchema = z
   }));
 export const RuntimeProfileListSchema = z.array(RuntimeProfileSchema);
 
+// Pre-create runtime-profile verification (NEOL-14). status fails closed to
+// "failed" so an unrecognized value cannot leave the dialog polling; an
+// unrecognized stage falls back to "unknown" for the generic failure copy.
+export const RuntimeProfileVerificationSchema = z
+  .object({
+    id: z.string(),
+    status: z.enum(["pending", "running", "passed", "failed"]).catch("failed"),
+    stage: z.string().nullish().catch("unknown"),
+    reason: z.string().nullish().catch(null),
+    detail: z.string().nullish().catch(null),
+    version: z.string().nullish().catch(null),
+    machine_name: z.string().nullish().catch(null),
+    daemon_id: z.string().nullish().catch(null),
+    created_at: z.string().catch(""),
+    completed_at: z.string().nullish().catch(null),
+  })
+  .passthrough();
+
 // Receipt evidence is optional across mixed server/desktop versions. A malformed
 // timestamp must never render the binding as verified.
 export const LarkInstallationSchema = z.object({

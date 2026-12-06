@@ -1652,6 +1652,9 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if len(ack.PendingLocalSkillImports) > 0 {
 		resp["pending_local_skill_imports"] = ack.PendingLocalSkillImports
 	}
+	if ack.PendingRuntimeProfileVerification != nil {
+		resp["pending_runtime_profile_verification"] = ack.PendingRuntimeProfileVerification
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -2014,6 +2017,38 @@ func (h *Handler) processHeartbeat(ctx context.Context, runtimeID string, req pr
 			slog.Warn("local skill import HasPending timed out", "runtime_id", runtimeID, "elapsed_ms", m.ProbeImportMs)
 		} else {
 			slog.Warn("local skill import HasPending failed", "error", probeErr, "runtime_id", runtimeID)
+		}
+	}
+
+	// Pre-create runtime-profile verification (NEOL-14). Same probe/claim
+	// shape as the queues above. An older store nil is tolerated so tests that
+	// build a partial Handler keep working.
+	if h.RuntimeProfileVerificationStore != nil {
+		probeVerifyCtx, cancelProbeVerify := context.WithTimeout(ctx, heartbeatHasPendingTimeout)
+		hasVerify, verifyErr := h.RuntimeProfileVerificationStore.HasPending(probeVerifyCtx, runtimeID)
+		cancelProbeVerify()
+		switch {
+		case verifyErr == nil && hasVerify:
+			pendingVerify, popVerifyErr := h.RuntimeProfileVerificationStore.PopPending(ctx, runtimeID)
+			if popVerifyErr != nil {
+				slog.Warn("runtime profile verification PopPending failed", "error", popVerifyErr, "runtime_id", runtimeID)
+			} else if pendingVerify != nil {
+				ack.PendingRuntimeProfileVerification = &protocol.DaemonHeartbeatPendingRuntimeProfileVerification{
+					ID:             pendingVerify.ID,
+					WorkspaceID:    pendingVerify.WorkspaceID,
+					ProfileID:      pendingVerify.ProfileID,
+					RuntimeType:    pendingVerify.RuntimeType,
+					ProtocolFamily: pendingVerify.ProtocolFamily,
+					CommandName:    pendingVerify.CommandName,
+					FixedArgs:      pendingVerify.FixedArgs,
+				}
+			}
+		case verifyErr != nil:
+			if errors.Is(verifyErr, context.DeadlineExceeded) || errors.Is(verifyErr, context.Canceled) {
+				slog.Warn("runtime profile verification HasPending timed out", "runtime_id", runtimeID)
+			} else {
+				slog.Warn("runtime profile verification HasPending failed", "error", verifyErr, "runtime_id", runtimeID)
+			}
 		}
 	}
 
@@ -6329,11 +6364,11 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 			// in order, so the conversion is checked by the compiler and breaks
 			// loudly if the query ever stops returning the whole row.
 			h.Bus.Publish(events.Event{
-				Type:               protocol.EventTaskMessage,
-				WorkspaceID:        workspaceID,
-				ActorType:          "system",
-				TaskID:             taskID,
-				ChatSessionID:      chatSessionID,
+				Type:                  protocol.EventTaskMessage,
+				WorkspaceID:           workspaceID,
+				ActorType:             "system",
+				TaskID:                taskID,
+				ChatSessionID:         chatSessionID,
 				ChatSessionOwnerID:    scope.ChatSessionOwnerID,
 				Payload:               taskMessageToPayload(db.TaskMessage(m), taskID, uuidToString(task.IssueID)),
 				ToolDetailsRestricted: audience.restricted,

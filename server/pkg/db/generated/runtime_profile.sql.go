@@ -534,6 +534,63 @@ func (q *Queries) ListEnabledRuntimeProfilesForWorkspace(ctx context.Context, wo
 	return items, nil
 }
 
+const listRuntimeProfileMachineRuntimes = `-- name: ListRuntimeProfileMachineRuntimes :many
+SELECT id, name, custom_name, device_info, status, metadata, last_seen_at
+FROM agent_runtime
+WHERE workspace_id = $1
+  AND daemon_id = $2
+  AND runtime_mode = 'local'
+ORDER BY last_seen_at DESC NULLS LAST, created_at ASC
+`
+
+type ListRuntimeProfileMachineRuntimesParams struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	DaemonID    pgtype.Text `json:"daemon_id"`
+}
+
+type ListRuntimeProfileMachineRuntimesRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	Name       string             `json:"name"`
+	CustomName pgtype.Text        `json:"custom_name"`
+	DeviceInfo string             `json:"device_info"`
+	Status     string             `json:"status"`
+	Metadata   []byte             `json:"metadata"`
+	LastSeenAt pgtype.Timestamptz `json:"last_seen_at"`
+}
+
+// Every local runtime instance a daemon already has registered in a
+// workspace. Pre-create verification reads this to answer three questions in
+// one pass: is the machine online, did it advertise
+// runtime-profile-verify-v1, and which runtime should receive the pending-work
+// hint. A machine hosts one runtime per provider, so this stays a tiny read.
+func (q *Queries) ListRuntimeProfileMachineRuntimes(ctx context.Context, arg ListRuntimeProfileMachineRuntimesParams) ([]ListRuntimeProfileMachineRuntimesRow, error) {
+	rows, err := q.db.Query(ctx, listRuntimeProfileMachineRuntimes, arg.WorkspaceID, arg.DaemonID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRuntimeProfileMachineRuntimesRow{}
+	for rows.Next() {
+		var i ListRuntimeProfileMachineRuntimesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.CustomName,
+			&i.DeviceInfo,
+			&i.Status,
+			&i.Metadata,
+			&i.LastSeenAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRuntimeProfileMachines = `-- name: ListRuntimeProfileMachines :many
 SELECT DISTINCT daemon_id FROM agent_runtime
 WHERE workspace_id = $1 AND runtime_mode = 'local'

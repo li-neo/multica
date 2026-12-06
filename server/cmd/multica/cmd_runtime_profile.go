@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -226,8 +228,26 @@ func runRuntimeProfileCreate(cmd *cobra.Command, _ []string) error {
 		body["description"] = description
 	}
 
-	ctx, cancel := cli.APIContext(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), cli.AtLeastAPITimeout(60*time.Second))
 	defer cancel()
+
+	verifyRuntimeType := runtimeType
+	if verifyRuntimeType == "" {
+		verifyRuntimeType = family
+	}
+	verificationID, unsupported, err := verifyRuntimeProfile(ctx, client, workspaceID, runtimeProfileVerificationRequest{
+		DaemonID:    daemonID,
+		RuntimeType: verifyRuntimeType,
+		CommandName: commandName,
+	})
+	if err != nil {
+		return err
+	}
+	if unsupported {
+		fmt.Fprintln(os.Stderr, "Warning: this server or the machine's daemon cannot verify the command before creating the runtime. The runtime will still be registered in the background; a failed registration shows in the runtime list.")
+	} else if verificationID != "" {
+		body["verification_id"] = verificationID
+	}
 
 	var profile map[string]any
 	if err := client.PostJSON(ctx, runtimeProfilesPath(workspaceID), body, &profile); err != nil {
@@ -274,15 +294,174 @@ func runRuntimeProfileUpdate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := cli.APIContext(context.Background())
+	path := runtimeProfilesPath(workspaceID) + "/" + profileID
+	ctx, cancel := context.WithTimeout(context.Background(), cli.AtLeastAPITimeout(60*time.Second))
 	defer cancel()
 
-	path := runtimeProfilesPath(workspaceID) + "/" + profileID
+	// The verification gate only applies when the command tuple actually
+	// changes; a display-name / description / enabled edit saves directly.
+	// Read the current row to compare, and to carry its fixed_args into the
+	// probe (the server compares them byte for byte).
+	var current map[string]any
+	if err := client.GetJSON(ctx, path, &current); err != nil {
+		return fmt.Errorf("load runtime profile: %w", err)
+	}
+	oldDaemon := strVal(current, "daemon_id")
+	newDaemon := oldDaemon
+	if v, ok := body["daemon_id"]; ok {
+		newDaemon = fmt.Sprintf("%v", v)
+	}
+	oldCommand := strVal(current, "command_name")
+	newCommand := oldCommand
+	if v, ok := body["command_name"]; ok {
+		newCommand = fmt.Sprintf("%v", v)
+	}
+	if newDaemon != oldDaemon || newCommand != oldCommand {
+		runtimeType := strVal(current, "runtime_type")
+		if runtimeType == "" {
+			runtimeType = strVal(current, "protocol_family")
+		}
+		verificationID, unsupported, err := verifyRuntimeProfile(ctx, client, workspaceID, runtimeProfileVerificationRequest{
+			DaemonID:    newDaemon,
+			ProfileID:   profileID,
+			RuntimeType: runtimeType,
+			CommandName: newCommand,
+			FixedArgs:   stringSliceVal(current, "fixed_args"),
+		})
+		if err != nil {
+			return err
+		}
+		if unsupported {
+			fmt.Fprintln(os.Stderr, "Warning: this server or the machine's daemon cannot verify the command before saving. The change will still be registered in the background; a failed registration shows in the runtime list.")
+		} else if verificationID != "" {
+			body["verification_id"] = verificationID
+		}
+	}
+
 	var profile map[string]any
 	if err := client.PatchJSON(ctx, path, body, &profile); err != nil {
 		return fmt.Errorf("update runtime profile: %w", err)
 	}
 	return outputRuntimeProfile(cmd, profile)
+}
+
+// runtimeProfileVerificationRequest mirrors the server's pre-create probe
+// body. fixed_args matter for the gate: the server compares the recorded
+// tuple against the profile row byte for byte.
+type runtimeProfileVerificationRequest struct {
+	DaemonID    string   `json:"daemon_id,omitempty"`
+	ProfileID   string   `json:"profile_id,omitempty"`
+	RuntimeType string   `json:"runtime_type"`
+	CommandName string   `json:"command_name"`
+	FixedArgs   []string `json:"fixed_args,omitempty"`
+}
+
+type runtimeProfileVerificationState struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	Stage       string `json:"stage"`
+	Reason      string `json:"reason"`
+	Detail      string `json:"detail"`
+	Version     string `json:"version"`
+	MachineName string `json:"machine_name"`
+	DaemonID    string `json:"daemon_id"`
+}
+
+func runtimeProfileVerificationsPath(workspaceID string) string {
+	return fmt.Sprintf("/api/workspaces/%s/runtime-profile-verifications", workspaceID)
+}
+
+// verifyRuntimeProfile starts a probe and polls until it reaches a terminal
+// state. It returns unsupported=true for an old daemon so the caller can
+// print the degradation warning and continue without a verification id.
+func verifyRuntimeProfile(ctx context.Context, client *cli.APIClient, workspaceID string, req runtimeProfileVerificationRequest) (verificationID string, unsupported bool, err error) {
+	var created struct {
+		Verification runtimeProfileVerificationState `json:"verification"`
+	}
+	if err := client.PostJSON(ctx, runtimeProfileVerificationsPath(workspaceID), req, &created); err != nil {
+		if runtimeProfileErrorCode(err) == "daemon_verification_unsupported" {
+			return "", true, nil
+		}
+		// A server that predates the endpoint has no gate either. Keep the
+		// legacy write path working instead of failing a create/update that
+		// would have succeeded before this capability existed.
+		var httpErr *cli.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return "", true, nil
+		}
+		return "", false, fmt.Errorf("verify runtime profile command: %w", err)
+	}
+	state := created.Verification
+	deadline := time.Now().Add(35 * time.Second)
+	for {
+		switch state.Status {
+		case "passed":
+			return state.ID, false, nil
+		case "failed":
+			stage := state.Stage
+			if stage == "" {
+				stage = "unknown"
+			}
+			reason := strings.TrimSpace(state.Reason)
+			if reason == "" {
+				reason = "the command could not be verified"
+			}
+			where := strings.TrimSpace(state.MachineName)
+			if where != "" {
+				where = " on " + where
+			}
+			return "", false, fmt.Errorf("runtime profile command verification failed%s (%s): %s", where, stage, reason)
+		}
+		if time.Now().After(deadline) {
+			return "", false, errors.New("timed out waiting for the runtime profile command verification")
+		}
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-time.After(time.Second):
+		}
+		var polled struct {
+			Verification runtimeProfileVerificationState `json:"verification"`
+		}
+		if err := client.GetJSON(ctx, runtimeProfileVerificationsPath(workspaceID)+"/"+state.ID, &polled); err != nil {
+			return "", false, fmt.Errorf("poll runtime profile verification: %w", err)
+		}
+		state = polled.Verification
+	}
+}
+
+// runtimeProfileErrorCode extracts the machine-readable `code` from an API
+// error body, if the server sent one.
+func runtimeProfileErrorCode(err error) string {
+	var httpErr *cli.HTTPError
+	if !errors.As(err, &httpErr) {
+		return ""
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal([]byte(httpErr.Body), &body) != nil {
+		return ""
+	}
+	return body.Code
+}
+
+func stringSliceVal(m map[string]any, key string) []string {
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func runRuntimeProfileDelete(cmd *cobra.Command, args []string) error {

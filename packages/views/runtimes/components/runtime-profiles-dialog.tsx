@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   ChevronDown,
@@ -22,9 +22,11 @@ import type {
   RuntimeProfileType,
 } from "@multica/core/types";
 import {
+  RuntimeProfileVerificationError,
   runtimeProfileListOptions,
   useCreateRuntimeProfile,
   useUpdateRuntimeProfile,
+  useVerifyRuntimeProfile,
 } from "@multica/core/runtimes";
 import { Button } from "@multica/ui/components/ui/button";
 import { IconButton } from "@multica/ui/components/common/icon-button";
@@ -65,6 +67,13 @@ import {
 } from "./runtime-profile-catalog";
 import { useT } from "../../i18n";
 import { customRuntimeDocsHref } from "./runtime-docs";
+import { ProfileVerificationPanel } from "./profile-verification-panel";
+import {
+  tupleChanged,
+  verificationSignature,
+  type ProfileVerificationTuple,
+  type VerificationPanelState,
+} from "./profile-verification";
 
 // The dialog runs in two surfaces that swap inside one Popup:
 //   - "browse": custom-first master list + adaptive detail
@@ -197,6 +206,7 @@ export function RuntimeProfilesDialog({
           <ProfileFormView
             wsId={wsId}
             daemonId={daemonId}
+            machineName={machineName}
             mode={state.mode}
             step={state.mode === "create" ? state.step : "details"}
             family={
@@ -650,6 +660,7 @@ function DetailRow({
 function ProfileFormView({
   wsId,
   daemonId,
+  machineName,
   mode,
   step,
   family,
@@ -663,6 +674,7 @@ function ProfileFormView({
 }: {
   wsId: string;
   daemonId?: string;
+  machineName?: string;
   mode: "create" | "edit";
   step: "family" | "details";
   family: RuntimeProfileType;
@@ -733,6 +745,7 @@ function ProfileFormView({
     <ProfileDetailsForm
       wsId={wsId}
       daemonId={daemonId}
+      machineName={machineName}
       mode={mode}
       family={family}
       profile={profile}
@@ -744,9 +757,25 @@ function ProfileFormView({
   );
 }
 
+// How long a passed probe may be reused for a retry after a save-side error
+// (duplicate display name). Matches the server's write window.
+const VERIFICATION_CACHE_MS = 5 * 60 * 1000;
+
+interface ProfileSubmission {
+  displayName: string;
+  description: string;
+  commandName: string;
+  fixedArgs: string[];
+  bindingDaemonId?: string;
+  verifyDaemonId?: string;
+  runtimeTypeForVerify: RuntimeProfileType;
+  signature: string;
+}
+
 function ProfileDetailsForm({
   wsId,
   daemonId,
+  machineName,
   mode,
   family,
   profile,
@@ -757,6 +786,7 @@ function ProfileDetailsForm({
 }: {
   wsId: string;
   daemonId?: string;
+  machineName?: string;
   mode: "create" | "edit";
   family: RuntimeProfileType;
   profile: RuntimeProfile | null;
@@ -769,21 +799,23 @@ function ProfileDetailsForm({
   const idPrefix = `runtime-profile-${useId().replace(/:/g, "")}`;
   const createProfile = useCreateRuntimeProfile(wsId);
   const updateProfile = useUpdateRuntimeProfile(wsId);
+  const verifyProfile = useVerifyRuntimeProfile(wsId);
   const canBindMachine = mode === "edit" && !profile?.daemon_id;
-  const { data: runtimes = [] } = useQuery({
-    ...runtimeListOptions(wsId),
-    enabled: canBindMachine,
-  });
+  const { data: runtimes = [] } = useQuery(runtimeListOptions(wsId));
+  const machines = useMemo(
+    () => buildRuntimeMachines(runtimes, { now: Date.now() }),
+    [runtimes],
+  );
   const machineOptions = useMemo(
     () => [
       { value: "", label: t(($) => $.profiles.form.machine_placeholder) },
-      ...buildRuntimeMachines(runtimes, { now: Date.now() }).flatMap((machine) =>
+      ...machines.flatMap((machine) =>
         machine.mode === "local" && machine.daemonId
           ? [{ value: machine.daemonId, label: machine.title }]
           : [],
       ),
     ],
-    [runtimes, t],
+    [machines, t],
   );
   const [bindingMachine, setBindingMachine] = useState("");
 
@@ -799,8 +831,19 @@ function ProfileDetailsForm({
   // as a generic banner.
   const [duplicateName, setDuplicateName] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [verification, setVerification] = useState<VerificationPanelState | null>(
+    null,
+  );
+  // A passed probe can be reused within its 5-minute write window (e.g. after
+  // a duplicate-name refusal). The server still owns single consumption.
+  const cacheRef = useRef<{ id: string; signature: string; at: number } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const submitting = createProfile.isPending || updateProfile.isPending;
+  const verifying = verification?.kind === "verifying";
+  const locked = submitting || verifying;
+
   const setField = (key: keyof ProfileFormValues, value: string) => {
     setValues((prev) => ({ ...prev, [key]: value }));
   };
@@ -810,31 +853,94 @@ function ProfileDetailsForm({
     [values.commandLine],
   );
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setFormError(null);
-    setDuplicateName(false);
-    const validationErrors = validateProfileForm(values);
-    if (!validationErrors.includes("commandLine") && !parsedCommand.ok) {
-      validationErrors.push("commandLine");
-    }
-    setErrors(validationErrors);
-    if (validationErrors.length > 0) return;
-    if (!parsedCommand.ok) return;
+  const machineLabel = useMemo(() => {
+    if (machineName) return machineName;
+    const id =
+      mode === "edit"
+        ? canBindMachine && bindingMachine
+          ? bindingMachine
+          : profile?.daemon_id
+        : daemonId;
+    if (!id) return null;
+    return machines.find((machine) => machine.daemonId === id)?.title ?? null;
+  }, [machineName, mode, canBindMachine, bindingMachine, profile?.daemon_id, daemonId, machines]);
 
-    const description = values.description.trim();
-    const commandName = parsedCommand.commandName;
-    const fixedArgs = parsedCommand.fixedArgs;
+  const profileTuple: ProfileVerificationTuple | null = useMemo(() => {
+    if (mode !== "edit" || !profile) return null;
+    return {
+      daemonId: profile.daemon_id ?? undefined,
+      runtimeType: profileRuntimeType(profile),
+      commandName: profile.command_name,
+      fixedArgs: profile.fixed_args,
+    };
+  }, [mode, profile]);
 
+  const buildSubmission = (): ProfileSubmission => {
+    const commandName = parsedCommand.ok ? parsedCommand.commandName : "";
+    const fixedArgs = parsedCommand.ok ? [...parsedCommand.fixedArgs] : [];
+    const bindingDaemonId =
+      mode === "edit" && canBindMachine && bindingMachine ? bindingMachine : undefined;
+    const verifyDaemonId =
+      mode === "edit" ? (bindingDaemonId ?? profile?.daemon_id ?? undefined) : daemonId;
+    const runtimeTypeForVerify =
+      mode === "edit" && profile ? profileRuntimeType(profile) : family;
+    const tuple: ProfileVerificationTuple = {
+      daemonId: verifyDaemonId,
+      runtimeType: runtimeTypeForVerify,
+      commandName,
+      fixedArgs,
+    };
+    return {
+      displayName: values.displayName.trim(),
+      description: values.description.trim(),
+      commandName,
+      fixedArgs,
+      bindingDaemonId,
+      verifyDaemonId,
+      runtimeTypeForVerify,
+      signature: verificationSignature(tuple),
+    };
+  };
+  const submission = buildSubmission();
+
+  // A terminal panel describes one tuple. Clear it when that tuple changes:
+  // an unsupported-daemon warning survives command/args edits (it is about
+  // the machine) but not a machine change.
+  const lastSignatureRef = useRef(submission.signature);
+  const lastMachineRef = useRef(submission.verifyDaemonId ?? "");
+  useEffect(() => {
+    const machine = submission.verifyDaemonId ?? "";
+    const signatureChanged = lastSignatureRef.current !== submission.signature;
+    const machineChanged = lastMachineRef.current !== machine;
+    lastSignatureRef.current = submission.signature;
+    lastMachineRef.current = machine;
+    if (!signatureChanged && !machineChanged) return;
+    setVerification((prev) => {
+      if (!prev || prev.kind === "verifying" || prev.kind === "passed") return prev;
+      if (prev.kind === "unsupported" && !machineChanged) return prev;
+      return null;
+    });
+  }, [submission.signature, submission.verifyDaemonId]);
+
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+    },
+    [],
+  );
+
+  const save = async (attempt: ProfileSubmission, verificationId?: string) => {
     try {
       if (mode === "create") {
         const created = await createProfile.mutateAsync({
           ...(daemonId ? { daemon_id: daemonId } : {}),
-          display_name: values.displayName.trim(),
+          display_name: attempt.displayName,
           runtime_type: family,
-          command_name: commandName,
-          fixed_args: fixedArgs,
-          ...(description ? { description } : {}),
+          command_name: attempt.commandName,
+          fixed_args: attempt.fixedArgs,
+          ...(attempt.description ? { description: attempt.description } : {}),
+          ...(verificationId ? { verification_id: verificationId } : {}),
         });
         toast.success(t(($) => $.profiles.form.toast_created));
         onSaved(created);
@@ -842,11 +948,12 @@ function ProfileDetailsForm({
         const updated = await updateProfile.mutateAsync({
           profileId: profile.id,
           patch: {
-            ...(canBindMachine && bindingMachine ? { daemon_id: bindingMachine } : {}),
-            display_name: values.displayName.trim(),
-            command_name: commandName,
-            fixed_args: fixedArgs,
-            description: description ? description : null,
+            ...(attempt.bindingDaemonId ? { daemon_id: attempt.bindingDaemonId } : {}),
+            display_name: attempt.displayName,
+            command_name: attempt.commandName,
+            fixed_args: attempt.fixedArgs,
+            description: attempt.description ? attempt.description : null,
+            ...(verificationId ? { verification_id: verificationId } : {}),
           },
         });
         toast.success(t(($) => $.profiles.form.toast_updated));
@@ -859,9 +966,21 @@ function ProfileDetailsForm({
           ? err.body.code : undefined;
       if (
         err instanceof ApiError && err.status === 409 &&
+        conflictCode === "runtime_profile_verification_required"
+      ) {
+        // The record was consumed or aged out between probe and write.
+        cacheRef.current = null;
+        setVerification({ kind: "error", code: "expired", machine: machineLabel });
+        return;
+      }
+      if (
+        err instanceof ApiError && err.status === 409 &&
         conflictCode !== "runtime_profile_machine_conflict"
       ) {
+        // A duplicate display name is not a verification failure: keep the
+        // passed result cached so renaming and resubmitting skips the probe.
         setDuplicateName(true);
+        setVerification(null);
         return;
       }
       setFormError(
@@ -869,9 +988,147 @@ function ProfileDetailsForm({
           ? err.message
           : t(($) => $.profiles.form.error_generic),
       );
+      setVerification(null);
     }
   };
 
+  const runVerification = async (attempt: ProfileSubmission) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setVerification({
+      kind: "verifying",
+      command: attempt.commandName,
+      machine: machineLabel,
+      slow: false,
+    });
+    slowTimerRef.current = setTimeout(() => {
+      setVerification((prev) =>
+        prev?.kind === "verifying" ? { ...prev, slow: true } : prev,
+      );
+    }, 10_000);
+    try {
+      const result = await verifyProfile(
+        {
+          ...(attempt.verifyDaemonId ? { daemon_id: attempt.verifyDaemonId } : {}),
+          ...(mode === "edit" && profile ? { profile_id: profile.id } : {}),
+          runtime_type: attempt.runtimeTypeForVerify,
+          command_name: attempt.commandName,
+          fixed_args: attempt.fixedArgs,
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      if (result.status === "passed") {
+        cacheRef.current = {
+          id: result.id,
+          signature: attempt.signature,
+          at: Date.now(),
+        };
+        setVerification({
+          kind: "passed",
+          machine: result.machine_name ?? machineLabel,
+        });
+        await save(attempt, result.id);
+        return;
+      }
+      setVerification({
+        kind: "failed",
+        stage: result.stage ?? "unknown",
+        machine: result.machine_name ?? machineLabel,
+        version: result.version,
+        detail: result.detail,
+        serverReason: result.reason,
+      });
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (err instanceof RuntimeProfileVerificationError) {
+        const code = err.code;
+        const machine = err.machineName ?? machineLabel;
+        if (code === "unsupported") {
+          setVerification({ kind: "unsupported", machine });
+          return;
+        }
+        setVerification({ kind: "error", code, machine });
+        return;
+      }
+      setVerification({ kind: "error", code: "network", machine: machineLabel });
+    } finally {
+      if (slowTimerRef.current) {
+        clearTimeout(slowTimerRef.current);
+        slowTimerRef.current = null;
+      }
+    }
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (verifying || submitting) return;
+    // A terminal panel owns the next action (retry / continue anyway); a bare
+    // Enter must not restart a probe the panel is already explaining.
+    if (verification) return;
+    setFormError(null);
+    setDuplicateName(false);
+    const validationErrors = validateProfileForm(values);
+    if (!validationErrors.includes("commandLine") && !parsedCommand.ok) {
+      validationErrors.push("commandLine");
+    }
+    setErrors(validationErrors);
+    if (validationErrors.length > 0) return;
+    if (!parsedCommand.ok) return;
+
+    const attempt = buildSubmission();
+    // A legacy profile with no bound machine has no single target to probe;
+    // the server's gate is skipped for the same reason. Create always probes
+    // (the server infers the machine when the caller omits it).
+    const needsProbe =
+      mode === "create" ||
+      (!!attempt.verifyDaemonId &&
+        !!profileTuple &&
+        tupleChanged(profileTuple, {
+          daemonId: attempt.verifyDaemonId,
+          runtimeType: attempt.runtimeTypeForVerify,
+          commandName: attempt.commandName,
+          fixedArgs: attempt.fixedArgs,
+        }));
+    if (!needsProbe) {
+      await save(attempt);
+      return;
+    }
+    const cached = cacheRef.current;
+    if (
+      cached &&
+      cached.signature === attempt.signature &&
+      Date.now() - cached.at < VERIFICATION_CACHE_MS
+    ) {
+      await save(attempt, cached.id);
+      return;
+    }
+    await runVerification(attempt);
+  };
+
+  const handleRetry = () => {
+    void runVerification(buildSubmission());
+  };
+  const handleContinueAnyway = () => {
+    void save(buildSubmission());
+  };
+  const handleCancel = () => {
+    abortRef.current?.abort();
+    onCancel();
+  };
+
+  // A terminal failure / unsupported / request-error panel owns the primary
+  // action (retry or "create anyway"); the footer then holds only Cancel.
+  const showPrimary =
+    !verification ||
+    verification.kind === "verifying" ||
+    verification.kind === "passed";
   const formId = `${idPrefix}-form`;
   const hasError = (field: ProfileFormErrorField) => errors.includes(field);
   const parseErrorMessage =
@@ -925,7 +1182,7 @@ function ProfileDetailsForm({
               onValueChange={(value) => {
                 setBindingMachine(value ?? "");
               }}
-              disabled={submitting}
+              disabled={locked}
             >
               <SelectTrigger
                 id={`${idPrefix}-machine`}
@@ -977,6 +1234,7 @@ function ProfileDetailsForm({
             value={values.displayName}
             onChange={(e) => setField("displayName", e.target.value)}
             placeholder={t(($) => $.profiles.form.display_name_placeholder)}
+            disabled={locked}
             aria-invalid={hasError("displayName") || duplicateName}
             aria-describedby={
               hasError("displayName") || duplicateName
@@ -1018,6 +1276,7 @@ function ProfileDetailsForm({
             value={values.commandLine}
             onChange={(e) => setField("commandLine", e.target.value)}
             placeholder={t(($) => $.profiles.form.command_name_placeholder)}
+            disabled={locked}
             aria-invalid={hasError("commandLine")}
             aria-describedby={
               hasError("commandLine") ? `${idPrefix}-command-error` : undefined
@@ -1068,6 +1327,7 @@ function ProfileDetailsForm({
             value={values.description}
             onChange={(e) => setField("description", e.target.value)}
             placeholder={t(($) => $.profiles.form.description_placeholder)}
+            disabled={locked}
             className="min-h-16 text-body"
           />
         </div>
@@ -1086,31 +1346,58 @@ function ProfileDetailsForm({
         )}
       </form>
 
-      <div className="flex shrink-0 justify-between gap-2 border-t bg-muted/30 px-6 py-3">
-        {mode === "create" ? (
-          <Button type="button" variant="ghost" size="sm" onClick={onBack}>
-            <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5" />
-            {t(($) => $.profiles.form.back)}
-          </Button>
-        ) : (
-          <span />
+      <div className="flex shrink-0 flex-col gap-3 border-t bg-muted/30 px-6 py-3">
+        {verification && (
+          <ProfileVerificationPanel
+            state={verification}
+            mode={mode}
+            command={submission.commandName}
+            onRetry={handleRetry}
+            onContinueAnyway={handleContinueAnyway}
+          />
         )}
-        <div className="flex gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={onCancel}>
-            {t(($) => $.profiles.form.cancel)}
-          </Button>
-          <Button type="submit" size="sm" form={formId} disabled={submitting}>
-            {submitting && (
-              <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+        <div className="flex justify-between gap-2">
+          {mode === "create" ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onBack}
+              disabled={locked}
+            >
+              <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5" />
+              {t(($) => $.profiles.form.back)}
+            </Button>
+          ) : (
+            <span />
+          )}
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={handleCancel}>
+              {t(($) => $.profiles.form.cancel)}
+            </Button>
+            {showPrimary && (
+              <Button
+                type="submit"
+                size="sm"
+                form={formId}
+                disabled={locked}
+                aria-busy={locked || undefined}
+              >
+                {locked && (
+                  <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                )}
+                {verifying
+                  ? t(($) => $.profiles.verification.verifying_button)
+                  : mode === "create"
+                    ? submitting
+                      ? t(($) => $.profiles.form.creating)
+                      : t(($) => $.profiles.form.create)
+                    : submitting
+                      ? t(($) => $.profiles.form.saving)
+                      : t(($) => $.profiles.form.save)}
+              </Button>
             )}
-            {mode === "create"
-              ? submitting
-                ? t(($) => $.profiles.form.creating)
-                : t(($) => $.profiles.form.create)
-              : submitting
-                ? t(($) => $.profiles.form.saving)
-                : t(($) => $.profiles.form.save)}
-          </Button>
+          </div>
         </div>
       </div>
     </div>

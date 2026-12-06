@@ -93,6 +93,19 @@ WHERE workspace_id = @workspace_id AND runtime_mode = 'local'
   AND (sqlc.narg('daemon_id')::text IS NULL OR daemon_id = sqlc.narg('daemon_id')::text)
 LIMIT 2;
 
+-- name: ListRuntimeProfileMachineRuntimes :many
+-- Every local runtime instance a daemon already has registered in a
+-- workspace. Pre-create verification reads this to answer three questions in
+-- one pass: is the machine online, did it advertise
+-- runtime-profile-verify-v1, and which runtime should receive the pending-work
+-- hint. A machine hosts one runtime per provider, so this stays a tiny read.
+SELECT id, name, custom_name, device_info, status, metadata, last_seen_at
+FROM agent_runtime
+WHERE workspace_id = @workspace_id
+  AND daemon_id = @daemon_id
+  AND runtime_mode = 'local'
+ORDER BY last_seen_at DESC NULLS LAST, created_at ASC;
+
 -- name: UpdateRuntimeProfile :one
 -- Partial update via COALESCE: NULL args leave the column unchanged. The
 -- protocol_family is intentionally NOT updatable — changing the underlying

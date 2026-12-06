@@ -221,7 +221,11 @@ func NewAPIClient(baseURL, workspaceID, token string) *APIClient {
 //
 // workspace-guests-v1 keeps guests in workspace member and invitation lists,
 // which the server hides from clients that cannot render the guest role.
-const clientCapabilities = "stable_attachment_urls,workspace-guests-v1"
+// runtime-profile-verify-v1 opts this CLI into the pre-create runtime-profile
+// verification gate (NEOL-14). Every `multica runtime profile create/update`
+// from this build verifies first, so the gate can apply without breaking the
+// command.
+const clientCapabilities = "stable_attachment_urls,workspace-guests-v1,runtime-profile-verify-v1"
 
 func (c *APIClient) setHeaders(req *http.Request) {
 	req.Header.Set("X-Client-Capabilities", clientCapabilities)

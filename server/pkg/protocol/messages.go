@@ -103,6 +103,13 @@ const (
 	// CLI has `doc comment add`. An older daemon would treat such a task as an
 	// issue run with no issue, so the claim fails it before launch instead.
 	DaemonCapabilityDocCommentV1 = "doc-comment-v1"
+	// DaemonCapabilityRuntimeProfileVerifyV1 advertises that the daemon can
+	// resolve and probe a custom runtime profile's command on request
+	// (heartbeat-carried pending work) before the profile is created or
+	// edited. The server only requires a verification for a profile whose
+	// machine advertises it; an older daemon keeps the legacy asynchronous
+	// registration behavior (NEOL-14 / BR-5).
+	DaemonCapabilityRuntimeProfileVerifyV1 = "runtime-profile-verify-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"
@@ -124,6 +131,14 @@ const (
 	// released before guests index their role tables by role and crash on an
 	// unknown one. Authorization never depends on it.
 	AppCapabilityWorkspaceGuestsV1 = "workspace-guests-v1"
+
+	// AppCapabilityRuntimeProfileVerifyV1 is advertised (X-Client-Capabilities)
+	// by app clients and the CLI that run the pre-create verification flow.
+	// A runtime-profile write from such a client is gated on a passed
+	// verification whenever the target machine can verify (NEOL-14). Older
+	// clients never sent it and keep today's ungated behavior, which gives
+	// installed desktop builds a version window (DECISION-3).
+	AppCapabilityRuntimeProfileVerifyV1 = "runtime-profile-verify-v1"
 )
 
 // ChatQuickAction is a server-validated follow-up attached to one assistant
@@ -210,6 +225,9 @@ const (
 	// its queued environment commands instead of heartbeating. Older daemons
 	// heartbeat as for any kind, which claims nothing.
 	PendingWorkKindEnvironmentCommand = "environment_command"
+	// PendingWorkKindRuntimeProfileVerify asks a capable daemon to claim a
+	// queued pre-create runtime-profile verification on its next heartbeat.
+	PendingWorkKindRuntimeProfileVerify = "runtime_profile_verify"
 )
 
 // PendingWorkPayload is sent from server to daemon as a wakeup hint when a
@@ -547,6 +565,24 @@ type DaemonHeartbeatAckPayload struct {
 	// that don't know this field silently ignore it (standard JSON behavior)
 	// and fall back to the singular PendingLocalSkillImport above.
 	PendingLocalSkillImports []DaemonHeartbeatPendingLocalSkillImport `json:"pending_local_skill_imports,omitempty"`
+	// PendingRuntimeProfileVerification asks a capable daemon to resolve and
+	// probe one custom runtime profile's command and report the outcome
+	// (NEOL-14). Additive: daemons that predate it ignore the field, and the
+	// server never queues one for a daemon that does not advertise
+	// DaemonCapabilityRuntimeProfileVerifyV1.
+	PendingRuntimeProfileVerification *DaemonHeartbeatPendingRuntimeProfileVerification `json:"pending_runtime_profile_verification,omitempty"`
+}
+
+// DaemonHeartbeatPendingRuntimeProfileVerification describes one pre-create
+// runtime-profile verification the daemon should run and report.
+type DaemonHeartbeatPendingRuntimeProfileVerification struct {
+	ID             string   `json:"id"`
+	WorkspaceID    string   `json:"workspace_id"`
+	ProfileID      string   `json:"profile_id,omitempty"`
+	RuntimeType    string   `json:"runtime_type"`
+	ProtocolFamily string   `json:"protocol_family"`
+	CommandName    string   `json:"command_name"`
+	FixedArgs      []string `json:"fixed_args,omitempty"`
 }
 
 // HeartbeatStatusRuntimeGone is the ack Status used when the runtime row no

@@ -196,6 +196,9 @@ export interface CreateRuntimeProfileRequest {
   fixed_args?: string[];
   visibility?: RuntimeProfileVisibility;
   enabled?: boolean;
+  // Passed pre-create probe for this exact tuple (NEOL-14). Omitted by
+  // clients that cannot verify or when the target daemon is too old.
+  verification_id?: string;
 }
 
 // PATCH body — every field optional; `protocol_family` is intentionally
@@ -208,6 +211,40 @@ export interface UpdateRuntimeProfileRequest {
   fixed_args?: string[];
   visibility?: RuntimeProfileVisibility;
   enabled?: boolean;
+  verification_id?: string;
+}
+
+// Pre-create runtime-profile verification (NEOL-14). The server asks the
+// target machine's daemon to resolve and probe the command, and the passed
+// result gates the profile write.
+export type RuntimeProfileVerificationStatus =
+  | "pending"
+  | "running"
+  | "passed"
+  | "failed";
+
+export interface RuntimeProfileVerification {
+  id: string;
+  status: RuntimeProfileVerificationStatus;
+  // Empty/unknown stages are tolerated: the UI maps anything unrecognized to
+  // a generic failure instead of rendering a raw enum.
+  stage: string | null;
+  reason: string | null;
+  detail: string | null;
+  version: string | null;
+  machine_name: string | null;
+  daemon_id: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface CreateRuntimeProfileVerificationRequest {
+  daemon_id?: string;
+  profile_id?: string;
+  protocol_family?: RuntimeProtocolFamily;
+  runtime_type?: RuntimeProfileType;
+  command_name: string;
+  fixed_args?: string[];
 }
 
 // Coarse classifier set by the backend when a task transitions to "failed".

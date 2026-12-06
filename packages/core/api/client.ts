@@ -84,6 +84,8 @@ import type {
   RuntimeProfile,
   CreateRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
+  RuntimeProfileVerification,
+  CreateRuntimeProfileVerificationRequest,
   InboxItem,
   InboxWorkspaceUnread,
   SnoozedInboxIssue,
@@ -337,6 +339,7 @@ import { getApiRequestObserver } from "./request-observer";
 import {
   RuntimeProfileSchema,
   RuntimeProfileListSchema,
+  RuntimeProfileVerificationSchema,
   AgentTaskListSchema,
   AgentTaskPageSchema,
   AgentActivityBucketListSchema,
@@ -941,6 +944,30 @@ export const CHAT_DRAFT_RESTORE_CAPABILITY = "chat-draft-restore-v1";
  * protocol.AppCapabilityWorkspaceGuestsV1.
  */
 export const WORKSPACE_GUESTS_CAPABILITY = "workspace-guests-v1";
+
+/**
+ * Advertised on runtime-profile writes from clients that run the pre-create
+ * verification flow (NEOL-14). The server only gates a write when the caller
+ * sends it AND the target machine can verify, which keeps older clients and
+ * older daemons on the legacy path. Must stay in sync with
+ * protocol.AppCapabilityRuntimeProfileVerifyV1.
+ */
+export const RUNTIME_PROFILE_VERIFY_CAPABILITY = "runtime-profile-verify-v1";
+
+// Malformed verification payloads fail closed: the dialog shows a generic
+// failure rather than treating an unreadable response as a pass.
+const runtimeProfileVerificationFallback: RuntimeProfileVerification = {
+  id: "",
+  status: "failed",
+  stage: "unknown",
+  reason: null,
+  detail: null,
+  version: null,
+  machine_name: null,
+  daemon_id: null,
+  created_at: "",
+  completed_at: null,
+};
 
 /**
  * Body shared by both unsubscribe endpoints: an omitted target means "the
@@ -3170,6 +3197,7 @@ export class ApiClient {
       {
         method: "POST",
         body: JSON.stringify(body),
+        headers: { "X-Client-Capabilities": RUNTIME_PROFILE_VERIFY_CAPABILITY },
       },
     );
     return parseWithFallback(result, RuntimeProfileSchema, result, {
@@ -3187,11 +3215,48 @@ export class ApiClient {
       {
         method: "PATCH",
         body: JSON.stringify(patch),
+        headers: { "X-Client-Capabilities": RUNTIME_PROFILE_VERIFY_CAPABILITY },
       },
     );
     return parseWithFallback(result, RuntimeProfileSchema, result, {
       endpoint: "runtimeProfile",
     });
+  }
+
+  async createRuntimeProfileVerification(
+    workspaceId: string,
+    body: CreateRuntimeProfileVerificationRequest,
+  ): Promise<RuntimeProfileVerification> {
+    const res = await this.fetch<{ verification?: unknown }>(
+      `/api/workspaces/${workspaceId}/runtime-profile-verifications`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        headers: { "X-Client-Capabilities": RUNTIME_PROFILE_VERIFY_CAPABILITY },
+      },
+    );
+    return parseWithFallback(
+      res.verification,
+      RuntimeProfileVerificationSchema,
+      runtimeProfileVerificationFallback,
+      { endpoint: "createRuntimeProfileVerification" },
+    );
+  }
+
+  async getRuntimeProfileVerification(
+    workspaceId: string,
+    verificationId: string,
+  ): Promise<RuntimeProfileVerification> {
+    const res = await this.fetch<{ verification?: unknown }>(
+      `/api/workspaces/${workspaceId}/runtime-profile-verifications/${verificationId}`,
+      { headers: { "X-Client-Capabilities": RUNTIME_PROFILE_VERIFY_CAPABILITY } },
+    );
+    return parseWithFallback(
+      res.verification,
+      RuntimeProfileVerificationSchema,
+      runtimeProfileVerificationFallback,
+      { endpoint: "getRuntimeProfileVerification" },
+    );
   }
 
   async deleteRuntimeProfile(
