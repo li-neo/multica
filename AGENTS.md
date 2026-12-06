@@ -162,3 +162,12 @@ This repository is public. PR titles and descriptions, commit messages, code com
 - Security fixes describe the corrected behavior, not how to exploit the old one, its production scope, or how long it was exposed. An exploitable vulnerability whose fix is not deployed goes through [SECURITY.md](SECURITY.md), not a public PR or issue.
 - Squash merges use the PR title and description as the commit message on `main`. Put `Co-authored-by:` trailers that release notes should credit at the end of the description.
 - Before `gh pr create`, `gh pr edit`, or a push, reread the title, description, and commit messages against this section.
+
+## Fork Workflow
+
+This repository is a long-lived fork of `multica-ai/multica`. `origin` is the fork; `upstream` is read-only.
+
+- `main` is the fork's integration branch. Change it only through PRs, and merge an upstream sync with a merge commit, never a squash.
+- Sync weekly, or before touching a high-churn file: fetch both remotes, then `git merge upstream/main` on a `sync/upstream-<date>` branch.
+- Resolve generated files (`server/pkg/db/generated`, `pnpm-lock.yaml`, `packages/core/paths/reserved-slugs.ts`) by regenerating, not by hand.
+- The full procedure, hot-file resolution table, and fork delta inventory are in [docs/upstream-sync.md](docs/upstream-sync.md).
