@@ -24,6 +24,22 @@ func addCommonProfileFlags(cmd *cobra.Command) {
 	cmd.Flags().String("token", "", "")
 }
 
+// profileVerificationPath reports whether path addresses the pre-create
+// command verification endpoint the CLI calls before writing a profile.
+func profileVerificationPath(path string) bool {
+	return strings.Contains(path, "/runtime-profile-verifications")
+}
+
+// writePassedProfileVerification answers a verification POST/GET with a
+// terminal passed record, so the CLI's poll returns instead of waiting out its
+// 35-second budget.
+func writePassedProfileVerification(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"verification": map[string]any{"id": "v-1", "status": "passed"},
+	})
+}
+
 func newProfileListTestCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "list"}
 	addCommonProfileFlags(cmd)
@@ -116,6 +132,10 @@ func TestRunRuntimeProfileCreate(t *testing.T) {
 	var gotMethod, gotPath string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if profileVerificationPath(r.URL.Path) {
+			writePassedProfileVerification(w)
+			return
+		}
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
@@ -190,6 +210,25 @@ func TestRunRuntimeProfileUpdateOnlySendsChangedFlags(t *testing.T) {
 	var gotMethod, gotPath string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if profileVerificationPath(r.URL.Path) {
+			writePassedProfileVerification(w)
+			return
+		}
+		// The update flow reads the current profile before deciding whether
+		// the command tuple changed. Keeping "keep-machine" here means the
+		// binding-only sub-case sends just daemon_id, as before.
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/runtime-profiles/prof-1") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "prof-1",
+				"daemon_id":       "keep-machine",
+				"protocol_family": "codex",
+				"runtime_type":    "codex",
+				"command_name":    "old-codex",
+				"fixed_args":      []string{},
+			})
+			return
+		}
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
@@ -404,6 +443,10 @@ func TestRunRuntimeProfileCreateOmpTarget(t *testing.T) {
 	t.Setenv("MULTICA_WORKSPACE_ID", "ws-123")
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if profileVerificationPath(r.URL.Path) {
+			writePassedProfileVerification(w)
+			return
+		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "prof-1"})

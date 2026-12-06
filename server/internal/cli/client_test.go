@@ -497,11 +497,14 @@ func TestNormalizeGOOS(t *testing.T) {
 // The same holds for workspace-guests-v1: without it, guests drop out of the
 // member lists the CLI resolves names from.
 //
+// runtime-profile-verify-v1 opts the CLI into the pre-create runtime-profile
+// verification gate; the CLI runs that flow, so it must advertise it.
+//
 // The exact string is load-bearing: the server matches the token literally
 // (handler.requestHasClientCapability), so it is asserted verbatim rather than
 // through the constant.
 func TestSetHeaders_AdvertisesStableAttachmentURLs(t *testing.T) {
-	const wantCapability = "stable_attachment_urls,workspace-guests-v1"
+	const wantCapability = "stable_attachment_urls,workspace-guests-v1,runtime-profile-verify-v1"
 
 	// Every verb goes through setHeaders, and an agent's read path is not only
 	// GET (comment add posts, attachment upload multiparts). Cover the shapes
