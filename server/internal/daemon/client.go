@@ -218,6 +218,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityWorkflowStatusMapV1,
 		protocol.DaemonCapabilityCLICommentSteerV1,
 		protocol.DaemonCapabilityDocCommentV1,
+		protocol.DaemonCapabilityRuntimeProfileVerifyV1,
 	}
 }
 
@@ -895,6 +896,9 @@ type (
 	PendingModelList        = protocol.DaemonHeartbeatPendingModelList
 	PendingLocalSkills      = protocol.DaemonHeartbeatPendingLocalSkills
 	PendingLocalSkillImport = protocol.DaemonHeartbeatPendingLocalSkillImport
+	// PendingRuntimeProfileVerification is the heartbeat-carried pre-create
+	// profile probe (NEOL-14).
+	PendingRuntimeProfileVerification = protocol.DaemonHeartbeatPendingRuntimeProfileVerification
 )
 
 func (c *Client) SendHeartbeat(ctx context.Context, runtimeID string) (*HeartbeatResponse, error) {
@@ -927,6 +931,13 @@ func (c *Client) ReportLocalSkillListResult(ctx context.Context, runtimeID, requ
 // ReportLocalSkillImportResult sends a runtime-local-skill bundle back to the server.
 func (c *Client) ReportLocalSkillImportResult(ctx context.Context, runtimeID, requestID string, result map[string]any) error {
 	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/runtimes/%s/local-skills/import/%s/result", runtimeID, requestID), result, nil)
+}
+
+// ReportRuntimeProfileVerification sends the pre-create profile probe outcome
+// back to the server (NEOL-14). Workspace-scoped because the verification is a
+// workspace resource, not a runtime capability.
+func (c *Client) ReportRuntimeProfileVerification(ctx context.Context, workspaceID, verificationID string, result map[string]any) error {
+	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/workspaces/%s/runtime-profile-verifications/%s/result", workspaceID, verificationID), result, nil)
 }
 
 // WorkspaceInfo holds minimal workspace metadata returned by the API.

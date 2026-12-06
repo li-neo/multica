@@ -256,7 +256,11 @@ type Handler struct {
 	ModelListStore        ModelListStore
 	LocalSkillListStore   LocalSkillListStore
 	LocalSkillImportStore LocalSkillImportStore
-	FeatureFlags          *featureflag.Service
+	// RuntimeProfileVerificationStore tracks pre-create profile probes
+	// (NEOL-14). Defaults to the in-memory implementation; the router swaps in
+	// Redis when available so multi-node deployments agree.
+	RuntimeProfileVerificationStore RuntimeProfileVerificationStore
+	FeatureFlags                    *featureflag.Service
 	// Collab is the live co-editing service for docs. Nil turns live editing
 	// off: docs save through the REST autosave path.
 	Collab *collab.Client
@@ -547,37 +551,38 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 	// a disabled client, which turns the feature off rather than failing.
 	taskSvc.QuickActions = llmClient
 	h := &Handler{
-		Queries:                      queries,
-		ReadSelector:                 dbreader.NewPrimaryOnly(queries),
-		DB:                           executor,
-		TxStarter:                    txStarter,
-		InboxReads:                   inboxread.New(inboxread.ConfigFromEnv()),
-		Hub:                          hub,
-		DaemonHub:                    daemonHub,
-		DaemonProfileRefresh:         daemonProfileRefresh,
-		DaemonWorkspaceRefresh:       daemonWorkspaceRefresh,
-		DaemonRuntimeGone:            daemonRuntimeGone,
-		Bus:                          bus,
-		TaskService:                  taskSvc,
-		PluginService:                service.NewPluginService(queries, txStarter),
-		IssueService:                 service.NewIssueService(queries, txStarter, bus, analyticsClient, taskSvc),
-		AutopilotService:             service.NewAutopilotService(queries, txStarter, bus, taskSvc),
-		EmailService:                 emailService,
-		UpdateStore:                  NewInMemoryUpdateStore(),
-		ModelListStore:               NewInMemoryModelListStore(),
-		ModelCatalogCache:            NewInMemoryModelCatalogCache(),
-		LocalSkillListStore:          NewInMemoryLocalSkillListStore(),
-		LocalSkillImportStore:        NewInMemoryLocalSkillImportStore(),
-		LivenessStore:                NewNoopLivenessStore(),
-		HeartbeatScheduler:           NewPassthroughHeartbeatScheduler(queries),
-		Storage:                      store,
-		CFSigner:                     cfSigner,
-		Analytics:                    analyticsClient,
-		QoderRateLimiter:             NewMemoryWebhookRateLimiter(WebhookRateLimit{Limit: 6, Window: time.Minute}),
-		WebhookRateLimiter:           NewMemoryWebhookRateLimiter(DefaultWebhookRateLimit()),
-		WebhookIPRateLimiter:         NewMemoryWebhookIPRateLimiter(DefaultWebhookIPRateLimit()),
-		WebhookAbsoluteIPRateLimiter: NewMemoryWebhookAbsoluteIPRateLimiter(DefaultWebhookAbsoluteIPRateLimit()),
-		InvitationRateLimiters:       NewMemoryInvitationRateLimiters(DefaultInvitationRateLimits()),
+		Queries:                         queries,
+		ReadSelector:                    dbreader.NewPrimaryOnly(queries),
+		DB:                              executor,
+		TxStarter:                       txStarter,
+		InboxReads:                      inboxread.New(inboxread.ConfigFromEnv()),
+		Hub:                             hub,
+		DaemonHub:                       daemonHub,
+		DaemonProfileRefresh:            daemonProfileRefresh,
+		DaemonWorkspaceRefresh:          daemonWorkspaceRefresh,
+		DaemonRuntimeGone:               daemonRuntimeGone,
+		Bus:                             bus,
+		TaskService:                     taskSvc,
+		PluginService:                   service.NewPluginService(queries, txStarter),
+		IssueService:                    service.NewIssueService(queries, txStarter, bus, analyticsClient, taskSvc),
+		AutopilotService:                service.NewAutopilotService(queries, txStarter, bus, taskSvc),
+		EmailService:                    emailService,
+		UpdateStore:                     NewInMemoryUpdateStore(),
+		ModelListStore:                  NewInMemoryModelListStore(),
+		ModelCatalogCache:               NewInMemoryModelCatalogCache(),
+		LocalSkillListStore:             NewInMemoryLocalSkillListStore(),
+		LocalSkillImportStore:           NewInMemoryLocalSkillImportStore(),
+		RuntimeProfileVerificationStore: NewInMemoryRuntimeProfileVerificationStore(),
+		LivenessStore:                   NewNoopLivenessStore(),
+		HeartbeatScheduler:              NewPassthroughHeartbeatScheduler(queries),
+		Storage:                         store,
+		CFSigner:                        cfSigner,
+		Analytics:                       analyticsClient,
+		QoderRateLimiter:                NewMemoryWebhookRateLimiter(WebhookRateLimit{Limit: 6, Window: time.Minute}),
+		WebhookRateLimiter:              NewMemoryWebhookRateLimiter(DefaultWebhookRateLimit()),
+		WebhookIPRateLimiter:            NewMemoryWebhookIPRateLimiter(DefaultWebhookIPRateLimit()),
+		WebhookAbsoluteIPRateLimiter:    NewMemoryWebhookAbsoluteIPRateLimiter(DefaultWebhookAbsoluteIPRateLimit()),
+		InvitationRateLimiters:          NewMemoryInvitationRateLimiters(DefaultInvitationRateLimits()),
 		CloudClient: cloudclient.NewClient(cloudclient.Config{
 			BaseURL: cfg.CloudURL,
 			Timeout: cfg.CloudTimeout,

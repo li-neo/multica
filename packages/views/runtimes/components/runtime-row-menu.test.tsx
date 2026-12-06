@@ -55,6 +55,8 @@ vi.mock("@multica/core/runtimes", () => ({
     isPending: false,
     mutateAsync: vi.fn(),
   }),
+  useVerifyRuntimeProfile: () => vi.fn(),
+  RuntimeProfileVerificationError: class extends Error {},
 }));
 
 vi.mock("@multica/core/agents", () => ({

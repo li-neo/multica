@@ -18,6 +18,28 @@ const mutationState = vi.hoisted(() => ({
   createProfile: vi.fn(),
   updateProfile: vi.fn(),
 }));
+const verificationState = vi.hoisted(() => ({
+  verify: vi.fn(),
+}));
+const verificationClasses = vi.hoisted(() => {
+  class RuntimeProfileVerificationError extends Error {
+    code: string;
+    machineName: string | null;
+    daemonId: string | null;
+    constructor(
+      code: string,
+      message: string,
+      options?: { machineName?: string | null; daemonId?: string | null },
+    ) {
+      super(message);
+      this.name = "RuntimeProfileVerificationError";
+      this.code = code;
+      this.machineName = options?.machineName ?? null;
+      this.daemonId = options?.daemonId ?? null;
+    }
+  }
+  return { RuntimeProfileVerificationError };
+});
 
 vi.mock("@tanstack/react-query", async () => {
   const actual = await vi.importActual<typeof import("@tanstack/react-query")>(
@@ -38,6 +60,7 @@ vi.mock("sonner", () => ({
 
 vi.mock("@multica/core/runtimes", () => ({
   deriveRuntimeHealth: () => "online",
+  RuntimeProfileVerificationError: verificationClasses.RuntimeProfileVerificationError,
   runtimeProfileListOptions: vi.fn((wsId: string) => ({
     queryKey: ["runtime-profiles", wsId, "list"],
   })),
@@ -49,6 +72,7 @@ vi.mock("@multica/core/runtimes", () => ({
     isPending: false,
     mutateAsync: mutationState.updateProfile,
   })),
+  useVerifyRuntimeProfile: vi.fn(() => verificationState.verify),
 }));
 
 vi.mock("./delete-runtime-profile-dialog", () => ({
@@ -78,6 +102,22 @@ function profile(overrides: Partial<RuntimeProfile> = {}): RuntimeProfile {
     enabled: true,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-02T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function passedVerification(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "verification-1",
+    status: "passed" as const,
+    stage: null,
+    reason: null,
+    detail: null,
+    version: "1.0.0",
+    machine_name: "Studio Mac",
+    daemon_id: "daemon-target",
+    created_at: "2026-01-01T00:00:00Z",
+    completed_at: "2026-01-01T00:00:01Z",
     ...overrides,
   };
 }
@@ -124,6 +164,7 @@ describe("RuntimeProfilesDialog", () => {
       }),
     );
     mutationState.updateProfile.mockResolvedValue(profile());
+    verificationState.verify.mockResolvedValue(passedVerification());
   });
 
   it.each([false, true])("binds an existing profile and surfaces usage conflicts (%s)", async (conflict) => {
@@ -177,6 +218,9 @@ describe("RuntimeProfilesDialog", () => {
         fixed_args: ["--model", "custom"], description: null,
       },
     }));
+    // A legacy profile with no bound machine has no target to probe, so the
+    // server's gate (and the client probe) are both skipped.
+    expect(verificationState.verify).not.toHaveBeenCalled();
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
@@ -263,6 +307,7 @@ describe("RuntimeProfilesDialog", () => {
         runtime_type: "omp",
         command_name: "wrapper",
         fixed_args: ["launch"],
+        verification_id: "verification-1",
       }),
     );
   });
@@ -284,6 +329,7 @@ describe("RuntimeProfilesDialog", () => {
         runtime_type: "devin",
         command_name: "team-devin",
         fixed_args: [],
+        verification_id: "verification-1",
       }),
     );
   });
@@ -318,6 +364,7 @@ describe("RuntimeProfilesDialog", () => {
         runtime_type: "codex",
         command_name: "agent",
         fixed_args: ["--model", "composer-2.5"],
+        verification_id: "verification-1",
       }),
     );
   });
@@ -366,6 +413,105 @@ describe("RuntimeProfilesDialog", () => {
       );
       expect(onClose).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("verifies the command on create before writing the profile", async () => {
+    renderDialog({ intent: "create", machineName: "Studio Mac" });
+    fireEvent.click(screen.getByRole("button", { name: /codex/i }));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Composer Agent" },
+    });
+    fireEvent.change(screen.getByLabelText("Command"), {
+      target: { value: "agent --model composer-2.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create runtime" }));
+
+    await waitFor(() =>
+      expect(verificationState.verify).toHaveBeenCalledWith(
+        {
+          daemon_id: "daemon-target",
+          runtime_type: "codex",
+          command_name: "agent",
+          fixed_args: ["--model", "composer-2.5"],
+        },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    expect(mutationState.createProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ verification_id: "verification-1" }),
+    );
+  });
+
+  it("blocks create and shows the failure panel when the command cannot be found", async () => {
+    verificationState.verify.mockResolvedValueOnce(
+      passedVerification({ status: "failed", stage: "command_not_found" }),
+    );
+    renderDialog({ intent: "create", machineName: "Studio Mac" });
+    fireEvent.click(screen.getByRole("button", { name: /codex/i }));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Broken Agent" },
+    });
+    fireEvent.change(screen.getByLabelText("Command"), {
+      target: { value: "missing-agent" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create runtime" }));
+
+    expect(await screen.findByText("Command not found")).toBeInTheDocument();
+    expect(screen.getByText(/Machine · Studio Mac/)).toBeInTheDocument();
+    expect(mutationState.createProfile).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Create runtime" })).not.toBeInTheDocument();
+    // The form values survive so the user can fix the command and retry.
+    expect(screen.getByLabelText("Command")).toHaveValue("missing-agent");
+  });
+
+  it("warns and creates without a verification id when the daemon is too old", async () => {
+    verificationState.verify.mockRejectedValueOnce(
+      new verificationClasses.RuntimeProfileVerificationError(
+        "unsupported",
+        "daemon too old",
+        { machineName: "Studio Mac" },
+      ),
+    );
+    renderDialog({ intent: "create", machineName: "Studio Mac" });
+    fireEvent.click(screen.getByRole("button", { name: /codex/i }));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Legacy Agent" },
+    });
+    fireEvent.change(screen.getByLabelText("Command"), {
+      target: { value: "legacy-agent" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create runtime" }));
+
+    expect(
+      await screen.findByText("This machine can't verify commands"),
+    ).toBeInTheDocument();
+    expect(mutationState.createProfile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }));
+    await waitFor(() => expect(mutationState.createProfile).toHaveBeenCalledOnce());
+    const body = mutationState.createProfile.mock.calls[0]![0] as Record<string, unknown>;
+    expect(body.verification_id).toBeUndefined();
+    expect(body.display_name).toBe("Legacy Agent");
+  });
+
+  it("skips verification when an edit only changes the display name", async () => {
+    renderDialog({ intent: "edit", initialProfile: profile() });
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Renamed only" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(mutationState.updateProfile).toHaveBeenCalledWith({
+        profileId: "prof-1",
+        patch: expect.objectContaining({ display_name: "Renamed only" }),
+      }),
+    );
+    expect(verificationState.verify).not.toHaveBeenCalled();
+    const patch = mutationState.updateProfile.mock.calls[0]![0] as {
+      patch: Record<string, unknown>;
+    };
+    expect(patch.patch.verification_id).toBeUndefined();
   });
 
   it("opens a custom runtime directly in edit mode", () => {

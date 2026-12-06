@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,6 +135,10 @@ type createRuntimeProfileRequest struct {
 	Description    *string  `json:"description"`
 	FixedArgs      []string `json:"fixed_args"`
 	Enabled        *bool    `json:"enabled"`
+	// VerificationID references a passed pre-create probe for the same tuple
+	// (NEOL-14). Optional: older clients and daemons that cannot verify do not
+	// need one.
+	VerificationID string `json:"verification_id"`
 }
 
 // CreateRuntimeProfile creates a machine-bound runtime profile. Admin-gated by the
@@ -201,33 +207,28 @@ func (h *Handler) CreateRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 
 	// Older clients omit the machine. Prefer the caller's sole local machine;
 	// never guess between multiple machines owned by that caller.
-	req.DaemonID = strings.TrimSpace(req.DaemonID)
-	machineParams := db.ListRuntimeProfileMachinesParams{WorkspaceID: wsUUID}
-	if req.DaemonID != "" {
-		machineParams.DaemonID = strToText(req.DaemonID)
-	} else {
-		machineParams.OwnerID = member.UserID
-	}
-	machines, err := h.Queries.ListRuntimeProfileMachines(r.Context(), machineParams)
+	machine, err := h.resolveRuntimeProfileMachine(r.Context(), wsUUID, member.UserID, req.DaemonID)
 	if err != nil {
+		if errors.Is(err, errProfileMachineUnavailable) {
+			writeError(w, http.StatusBadRequest, "daemon_id must select a registered local machine; upgrade your client or pass daemon_id explicitly")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to resolve runtime profile machine")
 		return
 	}
-	if req.DaemonID == "" && len(machines) == 0 {
-		machines, err = h.Queries.ListRuntimeProfileMachines(r.Context(), db.ListRuntimeProfileMachinesParams{WorkspaceID: wsUUID})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to resolve runtime profile machine")
-			return
-		}
-	}
-	if len(machines) != 1 {
-		writeError(w, http.StatusBadRequest, "daemon_id must select a registered local machine; upgrade your client or pass daemon_id explicitly")
+
+	allowed, consumeID := h.enforceRuntimeProfileVerificationGate(
+		r.Context(), w, r, wsUUID, member.UserID,
+		machine.String, req.RuntimeType, req.ProtocolFamily, req.CommandName,
+		fixedArgs, req.VerificationID,
+	)
+	if !allowed {
 		return
 	}
 
 	profile, err := h.Queries.CreateRuntimeProfile(r.Context(), db.CreateRuntimeProfileParams{
 		WorkspaceID:    wsUUID,
-		DaemonID:       machines[0],
+		DaemonID:       machine,
 		DisplayName:    req.DisplayName,
 		ProtocolFamily: req.ProtocolFamily,
 		RuntimeType:    req.RuntimeType,
@@ -249,12 +250,42 @@ func (h *Handler) CreateRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	profileID := uuidToString(profile.ID)
+	h.consumeRuntimeProfileVerification(r.Context(), consumeID, profileID)
 	h.requestDaemonRuntimeProfileRefresh(wsID, profileID)
 	h.publish(protocol.EventDaemonRegister, wsID, "member", uuidToString(member.UserID), map[string]any{
 		"runtime_profile_id": profileID,
 	})
 
 	writeJSON(w, http.StatusCreated, runtimeProfileToResponse(profile))
+}
+
+// resolveRuntimeProfileMachine picks the single local machine a profile
+// belongs to. Older clients omit daemon_id: prefer the caller's sole machine,
+// then fall back to the workspace's sole machine, and never guess between
+// multiple candidates. Shared by profile create and pre-create verification so
+// both infer the machine identically.
+func (h *Handler) resolveRuntimeProfileMachine(ctx context.Context, wsUUID, ownerID pgtype.UUID, daemonID string) (pgtype.Text, error) {
+	daemonID = strings.TrimSpace(daemonID)
+	machineParams := db.ListRuntimeProfileMachinesParams{WorkspaceID: wsUUID}
+	if daemonID != "" {
+		machineParams.DaemonID = strToText(daemonID)
+	} else {
+		machineParams.OwnerID = ownerID
+	}
+	machines, err := h.Queries.ListRuntimeProfileMachines(ctx, machineParams)
+	if err != nil {
+		return pgtype.Text{}, err
+	}
+	if daemonID == "" && len(machines) == 0 {
+		machines, err = h.Queries.ListRuntimeProfileMachines(ctx, db.ListRuntimeProfileMachinesParams{WorkspaceID: wsUUID})
+		if err != nil {
+			return pgtype.Text{}, err
+		}
+	}
+	if len(machines) != 1 {
+		return pgtype.Text{}, errProfileMachineUnavailable
+	}
+	return machines[0], nil
 }
 
 // ListRuntimeProfiles returns every runtime profile in the workspace.
@@ -316,6 +347,9 @@ type updateRuntimeProfileRequest struct {
 	Description    *string   `json:"description"`
 	FixedArgs      *[]string `json:"fixed_args"`
 	Enabled        *bool     `json:"enabled"`
+	// VerificationID is required only when the command tuple actually changes
+	// and the target machine can verify (NEOL-14).
+	VerificationID string `json:"verification_id"`
 }
 
 // UpdateRuntimeProfile applies a partial update. runtime_type and protocol_family are immutable
@@ -379,8 +413,66 @@ func (h *Handler) UpdateRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 		params.Enabled = pgtype.Bool{Bool: *req.Enabled, Valid: true}
 	}
 
+	// Read the current row before writing: the verification gate only applies
+	// when daemon_id / command_name / fixed_args actually change (BR-1,
+	// FR-6). Display-name and description edits must save with no probe.
+	oldProfile, err := h.Queries.GetRuntimeProfileForWorkspace(r.Context(), db.GetRuntimeProfileForWorkspaceParams{
+		ID:          profileUUID,
+		WorkspaceID: wsUUID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "runtime profile not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load runtime profile")
+		return
+	}
+	oldDaemon := ""
+	if oldProfile.DaemonID.Valid {
+		oldDaemon = oldProfile.DaemonID.String
+	}
+	newDaemon := oldDaemon
+	if req.DaemonID != nil {
+		newDaemon = strings.TrimSpace(*req.DaemonID)
+	}
+	newCommand := oldProfile.CommandName
+	if req.CommandName != nil {
+		newCommand = strings.TrimSpace(*req.CommandName)
+	}
+	newFixedArgs := oldProfile.FixedArgs
+	if req.FixedArgs != nil {
+		canonical, err := marshalFixedArgs(*req.FixedArgs)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		newFixedArgs = canonical
+	}
+	tupleChanged := newDaemon != oldDaemon ||
+		newCommand != oldProfile.CommandName ||
+		!bytes.Equal(newFixedArgs, oldProfile.FixedArgs)
+	// A request that moves an already-bound profile to another machine is
+	// refused below by the binding path; do not let the verification gate
+	// answer first with a less useful conflict.
+	machineMoveInvalid := req.DaemonID != nil && oldProfile.DaemonID.Valid && newDaemon != oldDaemon
+
+	consumeID := ""
+	if tupleChanged && !machineMoveInvalid {
+		allowed, verifyConsumeID := h.enforceRuntimeProfileVerificationGate(
+			r.Context(), w, r, wsUUID, member.UserID,
+			newDaemon,
+			agent.ProfileRuntimeType(oldProfile.RuntimeType, oldProfile.ProtocolFamily),
+			oldProfile.ProtocolFamily,
+			newCommand, newFixedArgs, req.VerificationID,
+		)
+		if !allowed {
+			return
+		}
+		consumeID = verifyConsumeID
+	}
+
 	var profile db.RuntimeProfile
-	var err error
 	var binding profileMachineBindingResult
 	if req.DaemonID != nil {
 		machine := strings.TrimSpace(*req.DaemonID)
@@ -417,6 +509,7 @@ func (h *Handler) UpdateRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	profileID := uuidToString(profile.ID)
+	h.consumeRuntimeProfileVerification(r.Context(), consumeID, profileID)
 	for _, runtime := range binding.removed {
 		h.NotifyRuntimeGone(uuidToString(runtime.ID))
 	}

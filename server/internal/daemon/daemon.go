@@ -3211,74 +3211,28 @@ func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, 
 			})
 			continue
 		}
-		// Resolve the executable to launch for this profile. A per-machine
-		// path override (MUL-3284, `multica runtime profile set-path`) wins
-		// over the PATH lookup when it is set AND points at a real
-		// executable — this is how an operator pins a profile to a binary
-		// that isn't on the daemon's PATH, or selects between multiple
-		// installs on the same host. A configured-but-unusable override
-		// (deleted/moved/non-executable) is logged and falls back to PATH
-		// and then to the matching provider command already discovered at
-		// daemon startup. The latter matters for GUI-launched daemons whose
-		// environment cannot resolve a CLI directly even though built-in
-		// discovery found it through a login shell or provider install path.
-		// When none of those sources resolves, the profile is skipped.
-		var resolved string
-		var failureReason string
-		if override := strings.TrimSpace(d.cfg.ProfileCommandOverrides[profile.ID]); override != "" {
-			if path, err := resolveProfileOverridePath(override); err == nil {
-				resolved = path
-				d.logger.Info("custom runtime profile: using per-machine command path override",
-					"workspace_id", workspaceID, "profile_id", profile.ID, "command_path", resolved)
-			} else {
-				failureReason = "Configured path override is not executable: " + override
-				d.logger.Warn("custom runtime profile: command path override not executable; falling back to PATH",
-					"workspace_id", workspaceID, "profile_id", profile.ID,
-					"override_path", override, "command_name", profile.CommandName)
-			}
+		// Resolve the executable to launch for this profile, shared with the
+		// pre-create verification path so both agree on PATH/override/
+		// discovered-provider resolution. Registration tolerates a failed
+		// version probe (the daemon registers with an empty version); the
+		// verification path treats it as not_executable.
+		resolution := d.resolveProfileCommand(ctx, profile.ID, profile.CommandName, runtimeType, profile.FixedArgs)
+		if resolution.Path == "" {
+			// Host doesn't have this command — expected on hosts that aren't
+			// provisioned for this profile. Skip without failing.
+			d.logger.Info("skip custom runtime profile: command not found on PATH or provider discovery",
+				"workspace_id", workspaceID, "profile_id", profile.ID,
+				"command_name", profile.CommandName)
+			*failedProfiles = append(*failedProfiles, map[string]string{
+				"profile_id":   profile.ID,
+				"command_name": profile.CommandName,
+				"reason":       resolution.Reason,
+			})
+			continue
 		}
-		if resolved == "" {
-			r, err := lookPath(profile.CommandName)
-			if err != nil {
-				if discovered, ok := d.agents()[runtimeType]; ok && discovered.Command == profile.CommandName && discovered.Path != "" {
-					resolved = discovered.Path
-					d.logger.Info("custom runtime profile: using discovered provider command path",
-						"workspace_id", workspaceID, "profile_id", profile.ID,
-						"protocol_family", profile.ProtocolFamily, "command_path", resolved)
-				} else {
-					// Host doesn't have this command — expected on hosts that aren't
-					// provisioned for this profile. Skip without failing.
-					d.logger.Info("skip custom runtime profile: command not found on PATH or provider discovery",
-						"workspace_id", workspaceID, "profile_id", profile.ID,
-						"command_name", profile.CommandName, "error", err)
-					if failureReason != "" {
-						failureReason += "; "
-					}
-					failureReason += "command not found on PATH or provider discovery: " + profile.CommandName
-					*failedProfiles = append(*failedProfiles, map[string]string{
-						"profile_id":   profile.ID,
-						"command_name": profile.CommandName,
-						"reason":       failureReason,
-					})
-					continue
-				}
-			} else {
-				resolved = r
-			}
-		}
-		// Best-effort version detection; an empty version is acceptable. The
-		// probe carries the profile's fixed_args so a wrapper reports the
-		// version of the CLI it execs rather than its own: `ccms start q36
-		// --version` is Claude Code's version, `ccms --version` is the
-		// wrapper's, and only the former means anything to the min-version
-		// gate (GH #7046).
-		version, verErr := detectAgentVersion(ctx, agent.NewCommand(resolved,
-			agent.FilterLaunchPrefix(runtimeType, profile.FixedArgs, d.logger)).ForVersionProbe(runtimeType))
-		if verErr != nil {
-			d.logger.Debug("custom runtime profile: version probe failed (registering with empty version)",
-				"workspace_id", workspaceID, "profile_id", profile.ID, "path", resolved, "error", verErr)
-			version = ""
-		}
+		resolved := resolution.Path
+		// An empty version is acceptable for registration.
+		version := resolution.Version
 		displayName := profile.DisplayName
 		if d.cfg.DeviceName != "" {
 			displayName = fmt.Sprintf("%s (%s)", displayName, d.cfg.DeviceName)
@@ -4767,13 +4721,15 @@ func (d *Daemon) handleHeartbeatActions(ctx context.Context, runtimeID string, r
 	if resp == nil {
 		return
 	}
-	if resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil || resp.PendingLocalSkillImport != nil {
+	if resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil ||
+		resp.PendingLocalSkillImport != nil || resp.PendingRuntimeProfileVerification != nil {
 		d.logger.Debug("heartbeat: pending actions",
 			"runtime_id", runtimeID,
 			"update", resp.PendingUpdate != nil,
 			"model_list", resp.PendingModelList != nil,
 			"local_skills", resp.PendingLocalSkills != nil,
 			"local_skill_import", resp.PendingLocalSkillImport != nil,
+			"runtime_profile_verification", resp.PendingRuntimeProfileVerification != nil,
 		)
 	}
 	if resp.PendingUpdate != nil {
@@ -4799,6 +4755,11 @@ func (d *Daemon) handleHeartbeatActions(ctx context.Context, runtimeID string, r
 	} else if resp.PendingLocalSkillImport != nil {
 		if rt := d.findRuntime(runtimeID); rt != nil {
 			go d.handleLocalSkillImport(ctx, *rt, *resp.PendingLocalSkillImport)
+		}
+	}
+	if resp.PendingRuntimeProfileVerification != nil {
+		if rt := d.findRuntime(runtimeID); rt != nil {
+			go d.handleRuntimeProfileVerification(ctx, *rt, *resp.PendingRuntimeProfileVerification)
 		}
 	}
 }
