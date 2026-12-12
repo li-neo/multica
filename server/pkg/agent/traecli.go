@@ -175,6 +175,12 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 	// for Result.Output while retaining the full text for error detection.
 	var deliverable acpDeliverableTracker
 	var streamingCurrentTurn atomic.Bool
+	// Background subagents keep streaming after session/prompt returns; their
+	// output and the wake-up turn it triggers are not the main reply (AC-7).
+	// suppressDeliverable is written and read only on the stdout reader
+	// goroutine, immediately around the frame it classifies.
+	var suppressDeliverable bool
+	subagents := &traecliSubagentTracker{}
 
 	promptDone := make(chan hermesPromptResult, 1)
 	activity := make(chan struct{}, 1)
@@ -200,7 +206,11 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 			if msg.Type == MessageToolUse {
 				msg.Tool = kimiToolNameFromTitle(msg.Tool)
 			}
-			deliverable.observe(msg)
+			// Background child output and the wake-up turn it triggers are
+			// visible on the task stream but never become the main reply.
+			if !suppressDeliverable && !subagents.settled() {
+				deliverable.observe(msg)
+			}
 			msgStream.send(msg)
 		},
 		onPromptDone: func(result hermesPromptResult) {
@@ -232,10 +242,20 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 				}
 				continue
 			}
+			var observation traecliSubagentObservation
+			suppressDeliverable = false
 			if streamingCurrentTurn.Load() {
 				history.observe(c.sessionID, frame)
+				observation = subagents.observeFrame(c.sessionID, frame)
+				suppressDeliverable = observation.suppressDeliverable
 			}
 			c.handleEnvelope(frame)
+			// The lifecycle frame is an already-completed tool_call with no
+			// rawInput, so the shared handler buffers it and emits nothing.
+			// Surface the completion on the task stream explicitly.
+			if observation.completion != nil {
+				emitTraecliSubagentCompletion(msgStream, *observation.completion)
+			}
 		}
 		readerErr = scanner.Err()
 		c.closeAllPending(fmt.Errorf("traecli process exited"))
@@ -404,6 +424,7 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 					resumeRejected = true
 				}
 			}
+			finalError = traecliAppendPendingSubagents(finalError, subagents.pendingIDs())
 		} else {
 			select {
 			case pr := <-promptDone:
@@ -414,7 +435,31 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 				c.mergeUsage(pr.usage)
 			default:
 			}
-			waitForACPNotificationQuiescence(runCtx, activity, readerDone, acpNotificationQuietTime, traecliReaderDrainGrace)
+			subagents.markPromptReturned()
+			// A prompt the runtime itself cancelled is terminal: there is no
+			// background work worth following, and the existing abort path
+			// still applies.
+			if subagents.everRegistered() && finalStatus == "completed" {
+				// The prompt response only ends the main turn. Follow every
+				// registered background child to its completion instead of
+				// closing the process under it (FR-1..FR-3).
+				latePrompt := func(pr hermesPromptResult) { c.mergeUsage(pr.usage) }
+				waitForTraecliSubagentCompletion(runCtx, activity, readerDone, promptDone, subagents, latePrompt)
+				// The completion wakes an extra turn whose text is not the
+				// reply (FR-4, AC-7); the tracker latches that once the last
+				// child finishes.
+				waitForTraecliSubagentSettle(runCtx, activity, readerDone, promptDone, subagents, latePrompt)
+				if runCtx.Err() == context.DeadlineExceeded {
+					finalStatus = "timeout"
+					finalError = fmt.Sprintf("traecli timed out after %s", timeout)
+				} else if runCtx.Err() == context.Canceled {
+					finalStatus = "aborted"
+					finalError = "execution cancelled"
+				}
+				finalError = traecliAppendPendingSubagents(finalError, subagents.pendingIDs())
+			} else {
+				waitForACPNotificationQuiescence(runCtx, activity, readerDone, acpNotificationQuietTime, traecliReaderDrainGrace)
+			}
 		}
 
 		duration := time.Since(startTime)
