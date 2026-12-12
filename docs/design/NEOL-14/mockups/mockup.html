@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NEOL-14 · Runtime profile verification — UI states</title>
+<style>
+  :root {
+    --page-canvas: oklch(0.988087 0 0);
+    --app-shell: oklch(0.964435 0.001327 286.375);
+    --surface: #fff;
+    --foreground: oklch(0.141 0.005 285.823);
+    --muted: oklch(0.967 0.001 286.375);
+    --muted-foreground: oklch(0.505 0.016 285.938);
+    --faint-foreground: oklch(0.606 0.016 285.938);
+    --border: oklch(0.945 0.003 286.32);
+    --input: oklch(0.92 0.004 286.32);
+    --primary: oklch(0.21 0.006 285.885);
+    --primary-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.577 0.245 27.325);
+    --warning: oklch(0.75 0.16 85);
+    --success: oklch(0.55 0.16 145);
+    --info: oklch(0.55 0.18 250);
+    --ring: oklch(0.705 0.015 286.067);
+    --floating-shadow: 0 16px 40px rgb(15 23 42 / 0.14), 0 3px 10px rgb(15 23 42 / 0.08);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--app-shell);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .board {
+    width: 1072px;
+    padding: 36px 36px 44px;
+    background: var(--page-canvas);
+    border-bottom: 1px solid var(--border);
+  }
+  .board-head { margin-bottom: 24px; }
+  .kicker {
+    font-size: 11px; line-height: 15px; font-weight: 600;
+    letter-spacing: .08em; text-transform: uppercase; color: var(--muted-foreground);
+  }
+  .board-title { margin: 4px 0 0; font-size: 20px; line-height: 28px; font-weight: 600; }
+  .board-sub { margin: 4px 0 0; font-size: 13px; line-height: 18px; color: var(--muted-foreground); }
+  .stage { display: flex; gap: 28px; align-items: flex-start; }
+
+  /* ---------- dialog ---------- */
+  .dialog {
+    width: 672px; flex: none; overflow: hidden;
+    background: var(--surface); border-radius: 12px;
+    box-shadow: var(--floating-shadow), 0 0 0 1px rgb(15 23 42 / .06);
+    position: relative;
+  }
+  .dialog-header { border-bottom: 1px solid var(--border); padding: 20px 24px; }
+  .header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .header-title {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+    font-size: 16px; line-height: 24px; font-weight: 600;
+  }
+  .header-title svg { color: var(--muted-foreground); flex: none; }
+  .header-desc { margin-top: 6px; font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
+  .header-desc a { color: var(--foreground); font-weight: 500; text-decoration: underline; text-underline-offset: 2px; display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; }
+  .icon-btn {
+    width: 28px; height: 28px; flex: none; display: grid; place-items: center;
+    border: 0; background: transparent; border-radius: 6px; color: var(--muted-foreground);
+  }
+  .dialog-form { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; }
+  .step-overline { font-size: 11px; line-height: 15px; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; color: var(--muted-foreground); }
+  .form-title { font-size: 14px; line-height: 20px; font-weight: 500; margin-top: -12px; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .label { font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
+  .input {
+    height: 36px; padding: 0 10px; border: 1px solid var(--input); border-radius: 6px;
+    font-size: 14px; line-height: 20px; color: var(--foreground); background: var(--surface);
+    display: flex; align-items: center; white-space: nowrap; overflow: hidden;
+  }
+  .input.mono { font-family: var(--font-mono); font-size: 13px; }
+  .input.textarea { height: 64px; align-items: flex-start; padding-top: 8px; color: var(--faint-foreground); }
+  .input[data-disabled="true"] { opacity: .55; background: color-mix(in oklch, var(--muted) 55%, white); }
+  .locked {
+    display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: color-mix(in oklch, var(--muted) 30%, white);
+    font-size: 14px; line-height: 20px;
+  }
+  .locked .dot { width: 16px; height: 16px; border-radius: 4px; background: color-mix(in oklch, var(--primary) 12%, white); border: 1px solid var(--border); }
+  .hint { font-size: 11px; line-height: 15px; color: var(--muted-foreground); }
+  .preview {
+    border: 1px solid var(--border); border-radius: 6px;
+    background: color-mix(in oklch, var(--muted) 20%, white);
+    padding: 8px 12px; display: flex; flex-direction: column; gap: 3px;
+    font-size: 11px; line-height: 15px; color: var(--muted-foreground);
+  }
+  .preview .row { display: flex; gap: 4px; min-width: 0; }
+  .preview .mono { font-family: var(--font-mono); color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .arg { border-radius: 3px; background: var(--surface); padding: 0 4px; font-family: var(--font-mono); color: var(--foreground); }
+
+  /* ---------- footer + verification region ---------- */
+  .dialog-footer {
+    border-top: 1px solid var(--border);
+    background: color-mix(in oklch, var(--muted) 30%, white);
+    padding: 12px 24px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .footer-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .footer-actions .right { display: flex; gap: 8px; margin-left: auto; }
+  .btn {
+    height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid transparent;
+    font-family: inherit; font-size: 13px; line-height: 18px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap;
+  }
+  .btn svg { flex: none; }
+  .btn-default { background: var(--primary); color: var(--primary-foreground); }
+  .btn-outline { background: var(--surface); border-color: var(--border); color: var(--foreground); }
+  .btn-ghost { background: transparent; color: var(--foreground); }
+  .btn[data-disabled="true"] { opacity: .5; }
+  .btn-sm-icon { padding: 0 8px; }
+
+  .verify-panel {
+    position: relative; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--surface); padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .verify-panel[data-tone="error"] { border-color: color-mix(in oklch, var(--destructive) 30%, transparent); background: color-mix(in oklch, var(--destructive) 5%, white); }
+  .verify-panel[data-tone="warning"] { border-color: color-mix(in oklch, var(--warning) 40%, transparent); background: color-mix(in oklch, var(--warning) 5%, white); }
+  .verify-panel[data-tone="success"] { border-color: color-mix(in oklch, var(--success) 30%, transparent); background: color-mix(in oklch, var(--success) 5%, white); }
+  .panel-main { display: flex; align-items: flex-start; gap: 10px; }
+  .panel-icon { flex: none; margin-top: 2px; }
+  .panel-icon.info { color: var(--info); }
+  .panel-icon.error { color: var(--destructive); }
+  .panel-icon.warning { color: var(--warning); }
+  .panel-icon.success { color: var(--success); }
+  .panel-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; padding-right: 22px; }
+  .panel-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .panel-title { font-size: 14px; line-height: 20px; font-weight: 500; }
+  .panel-title[data-tone="error"] { color: var(--destructive); }
+  .panel-meta { font-size: 12px; line-height: 16px; color: var(--muted-foreground); white-space: nowrap; }
+  .panel-meta .mono { font-family: var(--font-mono); font-size: 11px; }
+  .panel-reason { font-size: 12px; line-height: 18px; color: var(--foreground); }
+  .panel-hint { font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
+  .panel-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+  .details-toggle {
+    display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent;
+    padding: 0; font-family: inherit; font-size: 11px; line-height: 15px; font-weight: 500;
+    color: var(--muted-foreground);
+  }
+  .details {
+    margin-top: 4px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--surface); overflow: hidden;
+  }
+  .details-row { padding: 6px 10px; font-size: 11px; line-height: 15px; }
+  .details-row + .details-row { border-top: 1px solid var(--border); }
+  .details-label { color: var(--muted-foreground); }
+  .details-mono { font-family: var(--font-mono); color: var(--foreground); }
+  .details pre {
+    margin: 4px 0 0; max-height: 72px; overflow: auto;
+    background: color-mix(in oklch, var(--muted) 35%, white); border-radius: 3px;
+    padding: 6px 8px; font-family: var(--font-mono); font-size: 11px; line-height: 15px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .link-inline { color: var(--foreground); font-size: 12px; line-height: 18px; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; display: inline-flex; align-items: center; gap: 4px; }
+
+  /* ---------- annotation ---------- */
+  .notes { width: 300px; flex: none; display: flex; flex-direction: column; gap: 12px; padding-top: 2px; }
+  .notes-title { font-size: 11px; line-height: 15px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted-foreground); }
+  .note { display: flex; gap: 8px; }
+  .note-num {
+    flex: none; width: 18px; height: 18px; border-radius: 999px; background: var(--foreground); color: #fff;
+    font-size: 10px; line-height: 18px; font-weight: 600; text-align: center; margin-top: 1px;
+  }
+  .note p { margin: 0; font-size: 12px; line-height: 18px; color: var(--foreground); }
+  .note p code { font-family: var(--font-mono); font-size: 11px; background: color-mix(in oklch, var(--muted) 60%, white); padding: 1px 4px; border-radius: 3px; }
+  .pin {
+    position: absolute; z-index: 3; width: 18px; height: 18px; border-radius: 999px;
+    background: var(--foreground); color: #fff; font-size: 10px; line-height: 18px;
+    font-weight: 600; text-align: center; box-shadow: 0 0 0 2px var(--surface);
+  }
+  .rel { position: relative; }
+  .dashed-target { outline: 1.5px dashed color-mix(in oklch, var(--info) 65%, transparent); outline-offset: 3px; border-radius: 6px; }
+  .tag-unchanged {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 10px; line-height: 14px;
+    font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--info);
+  }
+
+  /* ---------- stage matrix ---------- */
+  .stage-matrix { width: 672px; flex: none; display: flex; flex-direction: column; gap: 10px; }
+  .stage-card {
+    border: 1px solid color-mix(in oklch, var(--destructive) 30%, transparent);
+    background: color-mix(in oklch, var(--destructive) 5%, white);
+    border-radius: 6px; padding: 10px 12px;
+    display: flex; gap: 10px; align-items: flex-start;
+  }
+  .stage-card .code {
+    flex: none; width: 168px; font-family: var(--font-mono); font-size: 11px; line-height: 15px;
+    color: var(--destructive); word-break: break-all;
+  }
+  .stage-card .copy { min-width: 0; }
+  .stage-card .copy strong { display: block; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--destructive); }
+  .stage-card .copy span { display: block; margin-top: 2px; font-size: 12px; line-height: 17px; }
+  .stage-card .ac { flex: none; font-size: 10px; line-height: 14px; font-weight: 600; color: var(--muted-foreground); }
+  .callout {
+    margin-top: 6px; border: 1px dashed var(--input); border-radius: 6px;
+    padding: 8px 10px; font-size: 12px; line-height: 17px; color: var(--muted-foreground);
+  }
+</style>
+</head>
+<body>
+
+<!-- ============================================================ -->
+<!-- STATE 1 — VERIFYING                                          -->
+<!-- ============================================================ -->
+<section class="board" data-frame="01-verifying">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 1 — Verifying (create, hard gate)</h1>
+    <p class="board-sub">Submit turns into a daemon probe. The whole parameter tuple is locked until a terminal result arrives.</p>
+  </div>
+  <div class="stage">
+    <div class="dialog">
+      <div class="dialog-header">
+        <div class="header-row">
+          <div class="header-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            New custom runtime
+          </div>
+          <button class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="header-desc">
+          Only Studio Mac will register this custom command.<br />
+          <a href="#">View setup guide
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="dialog-form">
+        <div class="step-overline">Step 2 of 2</div>
+        <div class="form-title">Configure the runtime</div>
+
+        <div class="field">
+          <div class="label">Base runtime</div>
+          <div class="locked"><span class="dot"></span> Codex</div>
+          <div class="hint">The base runtime cannot be changed after creation.</div>
+        </div>
+
+        <div class="field rel">
+          <span class="pin" style="top:-7px;right:-7px">3</span>
+          <div class="label">Display name</div>
+          <div class="input" data-disabled="true">Team Codex</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Command</div>
+          <div class="input mono" data-disabled="true">codex --model composer-2.5</div>
+          <div class="preview">
+            <div class="row"><span>Executable:</span><span class="mono">codex</span></div>
+            <div class="row"><span>Args:</span><span class="arg">--model</span><span class="arg">composer-2.5</span></div>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label">Description</div>
+          <div class="input textarea" data-disabled="true">Used by the platform team for internal tasks</div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <div class="verify-panel rel" data-tone="default">
+          <span class="pin" style="top:-7px;left:-7px">1</span>
+          <div class="panel-main">
+            <span class="panel-icon info">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+            </span>
+            <div class="panel-body">
+              <div class="panel-title-row rel">
+                <div class="panel-title">Verifying codex --model composer-2.5…</div>
+                <span class="pin" style="top:-6px;right:-18px">2</span>
+              </div>
+              <div class="panel-hint rel">Waiting for Studio Mac to respond. This can take up to 30 seconds.
+                <span class="pin" style="top:-6px;right:-18px">7</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button class="btn btn-ghost rel"><span class="pin" style="top:-9px;left:-9px">5</span>← Back</button>
+          <div class="right">
+            <button class="btn btn-outline">Cancel</button>
+            <button class="btn btn-default rel" data-disabled="true" aria-busy="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+              <span class="pin" style="top:-9px;left:-9px">4</span>
+              Verifying...
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>Status region lives in the footer block, above the action row. It is <code>shrink-0</code>, so it never scrolls out of view when the form is long.</p></div>
+      <div class="note"><span class="note-num">2</span><p>Title carries the exact command line; machine name is in the hint line. Together they answer “what is being checked, and where”.</p></div>
+      <div class="note"><span class="note-num">3</span><p>Every input is disabled while verifying: display name, command, description, machine. The verification record is bound to this tuple; editing it mid-flight would submit values that were never probed.</p></div>
+      <div class="note"><span class="note-num">4</span><p>Primary button: <code>disabled</code> + spinner + <code>aria-busy</code>, label “Verifying...”. Enter-to-submit is guarded in <code>handleSubmit</code> so implicit submission cannot start a second probe.</p></div>
+      <div class="note"><span class="note-num">5</span><p>Back is disabled during verification. Because the probe can take up to 30 s, the predecessor step would only lose the draft and orphan the record.</p></div>
+      <div class="note"><span class="note-num">6</span><p><code>role="status"</code> + <code>aria-live="polite"</code>; focus moves to this region when the probe starts. No percentage or fake stage progress — the server only exposes pending vs terminal.</p></div>
+      <div class="note"><span class="note-num">7</span><p>Cancel stays enabled: closing abandons the attempt. The record is a short-lived server store (10 min TTL), so an abandoned probe cleans itself up.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- STATE 2 — FAILED: COMMAND NOT FOUND                          -->
+<!-- ============================================================ -->
+<section class="board" data-frame="02-failed-command-not-found">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 2 — Failed: command not found</h1>
+    <p class="board-sub">The panel is the diagnosis surface and the only primary action. Form values are preserved.</p>
+  </div>
+  <div class="stage">
+    <div class="dialog">
+      <div class="dialog-header">
+        <div class="header-row">
+          <div class="header-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            New custom runtime
+          </div>
+          <button class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="header-desc">
+          Only Studio Mac will register this custom command.<br />
+          <a href="#">View setup guide
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="dialog-form">
+        <div class="step-overline">Step 2 of 2</div>
+        <div class="form-title">Configure the runtime</div>
+
+        <div class="field">
+          <div class="label">Base runtime</div>
+          <div class="locked"><span class="dot"></span> Codex</div>
+          <div class="hint">The base runtime cannot be changed after creation.</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Display name</div>
+          <div class="input">Team Codex</div>
+        </div>
+
+        <div class="field rel">
+          <span class="pin" style="top:-7px;right:-7px">6</span>
+          <div class="label">Command</div>
+          <div class="input mono">codex --model composer-2.5</div>
+          <div class="preview">
+            <div class="row"><span>Executable:</span><span class="mono">codex</span></div>
+            <div class="row"><span>Args:</span><span class="arg">--model</span><span class="arg">composer-2.5</span></div>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label">Description</div>
+          <div class="input textarea">Used by the platform team for internal tasks</div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <div class="verify-panel rel" data-tone="error">
+          <span class="pin" style="top:-7px;left:-7px">8</span>
+          <div class="panel-main">
+            <span class="panel-icon error">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+            </span>
+            <div class="panel-body">
+              <div class="panel-title-row rel">
+                <div class="panel-title" data-tone="error">Command not found</div>
+                <span class="pin" style="top:-6px;right:-18px">1</span>
+              </div>
+              <div class="panel-meta rel">Machine · <strong>Studio Mac</strong>
+                <span class="pin" style="top:-6px;right:-18px">2</span>
+              </div>
+              <div class="panel-reason rel">Multica couldn't find <span class="details-mono">codex</span> on Studio Mac. Check the spelling or use an absolute path.
+                <span class="pin" style="top:-6px;right:-18px">3</span>
+              </div>
+              <details open>
+                <summary class="details-toggle">Technical details
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+                </summary>
+                <div class="details rel">
+                  <span class="pin" style="top:-7px;right:-7px">4</span>
+                  <div class="details-row"><span class="details-label">Stage:</span> <span class="details-mono">command_not_found</span></div>
+                  <div class="details-row"><span class="details-label">Output:</span>
+                    <pre>/bin/sh: codex: command not found</pre>
+                  </div>
+                </div>
+              </details>
+              <div class="panel-actions">
+                <button class="btn btn-default rel"><span class="pin" style="top:-9px;left:-9px">5</span>
+                  Verify again
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="footer-actions rel">
+          <span class="pin" style="top:-7px;left:-7px">7</span>
+          <button class="btn btn-ghost">← Back</button>
+          <div class="right">
+            <button class="btn btn-outline">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>Title is the readable stage name, not the raw enum. It is the first thing a screen reader announces and the focus target (<code>role="alert"</code>, <code>tabIndex={-1}</code>).</p></div>
+      <div class="note"><span class="note-num">2</span><p>Machine name is always shown. Without it, “command not found” is ambiguous on multi-machine workspaces.</p></div>
+      <div class="note"><span class="note-num">3</span><p>Reason gives the next step (check spelling / use an absolute path), not just the symptom.</p></div>
+      <div class="note"><span class="note-num">4</span><p>Technical details are collapsed by default: raw stage + server-truncated output (≤ 500 chars), 96 px cap with inner scroll. A long CLI log can never blow up the dialog.</p></div>
+      <div class="note"><span class="note-num">5</span><p>“Verify again” lives inside the panel — it is the only primary action in the failed state. One dominant action per dialog.</p></div>
+      <div class="note"><span class="note-num">6</span><p>Editing the command, fixed args or machine dismisses the panel immediately and restores the footer primary. Editing display name / description does not.</p></div>
+      <div class="note"><span class="note-num">7</span><p>The footer keeps only Back and Cancel while failed; no duplicate submit button. The form values stay intact (FR-5).</p></div>
+      <div class="note"><span class="note-num">8</span><p><code>role="alert"</code> + focus move on failure. Border <code>destructive/30</code>, fill <code>destructive/5</code> — the same warning-box recipe the delete dialog uses.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- STATE 3 — STAGE COPY MATRIX                                  -->
+<!-- ============================================================ -->
+<section class="board" data-frame="03-stage-matrix">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 3 — Failure stages produced by v1</h1>
+    <p class="board-sub">Same panel, five stage-specific titles and reasons. The stage set is open-ended; unknown values fall back safely.</p>
+  </div>
+  <div class="stage">
+    <div class="stage-matrix">
+      <div class="stage-card">
+        <div class="code">machine_offline</div>
+        <div class="copy"><strong>Machine offline</strong><span>Studio Mac isn't online. Bring it online, then verify again. Until then the runtime can't be created.</span></div>
+        <div class="ac">AC-4 / FR-8</div>
+      </div>
+      <div class="stage-card">
+        <div class="code">command_not_found</div>
+        <div class="copy"><strong>Command not found</strong><span>Multica couldn't find codex on Studio Mac. Check the spelling or use an absolute path.</span></div>
+        <div class="ac">AC-2</div>
+      </div>
+      <div class="stage-card">
+        <div class="code">not_executable</div>
+        <div class="copy"><strong>Command can't run</strong><span>codex couldn't be started on Studio Mac, or it exited with an error. Make sure it runs from a terminal there.</span></div>
+        <div class="ac">AC-3</div>
+      </div>
+      <div class="stage-card">
+        <div class="code">version_too_low</div>
+        <div class="copy"><strong>Version too low</strong><span>codex on Studio Mac is older than Multica requires. Update it, then verify again.</span></div>
+        <div class="ac">AC-3</div>
+      </div>
+      <div class="stage-card">
+        <div class="code">timeout</div>
+        <div class="copy"><strong>Verification timed out</strong><span>Studio Mac didn't respond within 30 seconds. Check that its daemon is running, then try again.</span></div>
+        <div class="ac">AC-7 / BR-3</div>
+      </div>
+      <div class="stage-card" style="border-color: var(--border); background: color-mix(in oklch, var(--muted) 20%, white);">
+        <div class="code" style="color: var(--muted-foreground);">any unknown value</div>
+        <div class="copy"><strong style="color: var(--foreground);">Verification failed</strong><span>Multica couldn't verify codex on Studio Mac. Open Technical details for the stage and output.</span></div>
+        <div class="ac">fallback</div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>v1 depth = resolve + version probe + minimum version. It does <strong>not</strong> produce <code>auth_failed</code>; no copy for that stage ships, so the UI never promises an auth check.</p></div>
+      <div class="note"><span class="note-num">2</span><p><code>protocol_handshake_failed</code> is reserved by the contract but not produced. If OP-2 chooses the handshake, adding it is one stage entry + one copy key per locale — no layout or component change.</p></div>
+      <div class="note"><span class="note-num">3</span><p>Every stage uses the same anatomy: title, machine, reason, technical details, retry. Only the strings differ, which keeps the state machine and tests small.</p></div>
+      <div class="note"><span class="note-num">4</span><p>Unknown values render the generic title and reason; the raw enum stays inside Technical details, where support can read it without users seeing an internal code.</p></div>
+      <div class="note"><span class="note-num">5</span><p>Machine-offline copy states the hard-block consequence explicitly (“can't be created”). That is the known cost of OP-1=A (RISK-3) and is not softened into a vague error.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- STATE 4 — PASSED → CREATING                                  -->
+<!-- ============================================================ -->
+<section class="board" data-frame="04-passed-creating">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 4 — Passed, creating the runtime</h1>
+    <p class="board-sub">Verification and creation are two calls. A one-line success state covers the gap without promising availability.</p>
+  </div>
+  <div class="stage">
+    <div class="dialog">
+      <div class="dialog-header">
+        <div class="header-row">
+          <div class="header-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            New custom runtime
+          </div>
+          <button class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="header-desc">
+          Only Studio Mac will register this custom command.<br />
+          <a href="#">View setup guide
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="dialog-form">
+        <div class="step-overline">Step 2 of 2</div>
+        <div class="form-title">Configure the runtime</div>
+
+        <div class="field">
+          <div class="label">Base runtime</div>
+          <div class="locked"><span class="dot"></span> Codex</div>
+          <div class="hint">The base runtime cannot be changed after creation.</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Display name</div>
+          <div class="input" data-disabled="true">Team Codex</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Command</div>
+          <div class="input mono" data-disabled="true">codex --model composer-2.5</div>
+          <div class="preview">
+            <div class="row"><span>Executable:</span><span class="mono">codex</span></div>
+            <div class="row"><span>Args:</span><span class="arg">--model</span><span class="arg">composer-2.5</span></div>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label">Description</div>
+          <div class="input textarea" data-disabled="true">Used by the platform team for internal tasks</div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <div class="verify-panel rel" data-tone="success">
+          <span class="pin" style="top:-7px;left:-7px">1</span>
+          <div class="panel-main">
+            <span class="panel-icon success">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/></svg>
+            </span>
+            <div class="panel-body">
+              <div class="panel-title">Verification passed</div>
+              <div class="panel-hint rel">The command runs on Studio Mac.
+                <span class="pin" style="top:-6px;right:-18px">2</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button class="btn btn-ghost" data-disabled="true">← Back</button>
+          <div class="right">
+            <button class="btn btn-outline">Cancel</button>
+            <button class="btn btn-default" data-disabled="true" aria-busy="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+              Creating...
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>Success strip appears the moment the probe returns <code>passed</code> and stays for the duration of the create/update request. Without it the user sees a 1–3 s dead gap.</p></div>
+      <div class="note"><span class="note-num">2</span><p>Copy says the command runs; it never says the runtime is online or ready. Verification is a point-in-time probe, not a health guarantee (RISK-4 / BR-4).</p></div>
+      <div class="note"><span class="note-num">3</span><p>The primary button reuses the existing <code>creating</code> / <code>saving</code> locale keys. Inputs stay locked so the verified tuple cannot change; Back is disabled; Cancel stays available (today’s behavior) — closing does not cancel a server write that is already in flight.</p></div>
+      <div class="note"><span class="note-num">4</span><p>On success: existing toast + close. The 45 s registration window keeps its current pending-row semantics; no failure alert is raised during it (FR-3).</p></div>
+      <div class="note"><span class="note-num">5</span><p>If creation fails after a pass (expired record, duplicate name, network), the success strip is replaced by the matching panel; the verified tuple stays cached so a retry does not re-probe inside the 5-minute window.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- STATE 5 — LEGACY DAEMON                                      -->
+<!-- ============================================================ -->
+<section class="board" data-frame="05-legacy-daemon">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 5 — Old daemon: explicit degrade</h1>
+    <p class="board-sub">The probe is physically unavailable. The UI says so, explains the fallback, and requires a deliberate “Create anyway”.</p>
+  </div>
+  <div class="stage">
+    <div class="dialog">
+      <div class="dialog-header">
+        <div class="header-row">
+          <div class="header-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            New custom runtime
+          </div>
+          <button class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="header-desc">
+          Only Studio Mac will register this custom command.<br />
+          <a href="#">View setup guide
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="dialog-form">
+        <div class="step-overline">Step 2 of 2</div>
+        <div class="form-title">Configure the runtime</div>
+
+        <div class="field">
+          <div class="label">Base runtime</div>
+          <div class="locked"><span class="dot"></span> Codex</div>
+          <div class="hint">The base runtime cannot be changed after creation.</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Display name</div>
+          <div class="input">Team Codex</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Command</div>
+          <div class="input mono">codex --model composer-2.5</div>
+          <div class="preview">
+            <div class="row"><span>Executable:</span><span class="mono">codex</span></div>
+            <div class="row"><span>Args:</span><span class="arg">--model</span><span class="arg">composer-2.5</span></div>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label">Description</div>
+          <div class="input textarea">Used by the platform team for internal tasks</div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <div class="verify-panel rel" data-tone="warning">
+          <span class="pin" style="top:-7px;left:-7px">1</span>
+          <div class="panel-main">
+            <span class="panel-icon warning">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+            </span>
+            <div class="panel-body">
+              <div class="panel-title-row rel">
+                <div class="panel-title">This machine can't verify commands</div>
+                <span class="pin" style="top:-6px;right:-18px">2</span>
+              </div>
+              <div class="panel-reason rel">The daemon on <strong>Studio Mac</strong> is an older version, so Multica can't check the command before creating the runtime. It will still be registered in the background; if the command doesn't work, the runtime list shows a registration error.
+                <span class="pin" style="top:-6px;right:-18px">3</span>
+              </div>
+              <div class="panel-actions" style="justify-content: space-between;">
+                <a class="link-inline rel" href="#" style="padding-right: 18px;">How to upgrade the daemon
+                  <span class="pin" style="top:-6px;right:-14px">4</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button class="btn btn-ghost">← Back</button>
+          <div class="right">
+            <button class="btn btn-outline">Cancel</button>
+            <button class="btn btn-default rel"><span class="pin" style="top:-9px;left:-9px">5</span>
+              Create anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>Warning tone is amber, not destructive: the path is supported, not an error. Container uses <code>warning/40</code> border + <code>warning/5</code> fill, matching existing warning boxes.</p></div>
+      <div class="note"><span class="note-num">2</span><p>Shown only after the verify call returns <code>409 daemon_verification_unsupported</code>. The UI does not pre-judge the daemon version.</p></div>
+      <div class="note"><span class="note-num">3</span><p>The consequence is explicit: registration continues in the background, and a bad command surfaces later as a registration error in the runtime list — the existing <code>failed_profiles</code> chain, not a silent success.</p></div>
+      <div class="note"><span class="note-num">4</span><p>Upgrade guidance links to the daemon-runtimes docs page (new tab). The docs step adds an “updating the daemon” section; the link can gain its fragment when that lands.</p></div>
+      <div class="note"><span class="note-num">5</span><p>Primary action is deliberately labelled “Create anyway” (edit: “Save anyway”). It creates without a <code>verification_id</code>. Never labelled “Create” — the degraded path must stay visible.</p></div>
+      <div class="note"><span class="note-num">6</span><p>No retry button: verifying again would hit the same 409. Cancel remains the only alternative to the explicit continue.</p></div>
+      <div class="note"><span class="note-num">7</span><p>If the daemon later upgrades and re-registers with the capability, the next create from this machine takes the normal hard-gate path. Nothing is persisted in the UI.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- STATE 6 — EDIT: DISPLAY NAME ONLY                            -->
+<!-- ============================================================ -->
+<section class="board" data-frame="06-edit-name-only">
+  <div class="board-head">
+    <div class="kicker">NEOL-14 · UI states</div>
+    <h1 class="board-title">State 6 — Edit: display name only</h1>
+    <p class="board-sub">Verification follows the parameter tuple, not the form. A rename saves directly.</p>
+  </div>
+  <div class="stage">
+    <div class="dialog">
+      <div class="dialog-header">
+        <div class="header-row">
+          <div class="header-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            Edit custom runtime
+          </div>
+          <button class="icon-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="header-desc">
+          Custom runtimes belong to one machine.<br />
+          <a href="#">View setup guide
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="dialog-form">
+        <div class="field">
+          <div class="label">Base runtime</div>
+          <div class="locked"><span class="dot"></span> Codex</div>
+          <div class="hint">The base runtime cannot be changed after creation.</div>
+        </div>
+
+        <div class="field rel">
+          <span class="pin" style="top:-7px;right:-7px">1</span>
+          <div class="label">Display name</div>
+          <div class="input">Team Codex EU</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Command</div>
+          <div class="input mono dashed-target">codex --model composer-2.5</div>
+          <div class="preview rel">
+            <span class="pin" style="top:-7px;right:-7px">2</span>
+            <div class="row"><span>Executable:</span><span class="mono">codex</span></div>
+            <div class="row"><span>Args:</span><span class="arg">--model</span><span class="arg">composer-2.5</span></div>
+          </div>
+          <div class="tag-unchanged">Unchanged — no verification</div>
+        </div>
+
+        <div class="field">
+          <div class="label">Description</div>
+          <div class="input textarea">Used by the platform team for internal tasks</div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <div class="footer-actions rel">
+          <span class="pin" style="top:-7px;left:-7px">3</span>
+          <span></span>
+          <div class="right">
+            <button class="btn btn-outline">Cancel</button>
+            <button class="btn btn-default">Save changes</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div class="notes-title">Annotations</div>
+      <div class="note"><span class="note-num">1</span><p>Display name and description are outside the verification tuple (BR-1). Submitting this form issues only <code>PATCH /runtime-profiles/{id}</code>.</p></div>
+      <div class="note"><span class="note-num">2</span><p>Tuple signature = <code>daemon_id + command_name + fixed_args</code> (order-sensitive). Unchanged signature → no verify call, no status region, no extra wait.</p></div>
+      <div class="note"><span class="note-num">3</span><p>The footer is exactly today’s edit footer. The state machine is skipped, not hidden behind a spinner.</p></div>
+      <div class="note"><span class="note-num">4</span><p>Changing command, fixed args or the machine (for a legacy profile with no daemon) switches to the same verifying → passed/failed machine as create. Server still re-checks the tuple independently, so a client that lies gets 409.</p></div>
+      <div class="note"><span class="note-num">5</span><p>A passed verification is cached against its tuple for the 5-minute write window. Fixing an unrelated error (duplicate name, network) and resubmitting reuses it instead of re-probing.</p></div>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>
