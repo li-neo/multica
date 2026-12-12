@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +20,21 @@ import (
 // stream, followed optionally by the main agent's wake-up turn.
 func fakeTraecliSubagentScript() string {
 	return `#!/bin/sh
+emit_subagent_child() {
+  printf '%s\n' "$TRAE_SUBAGENT_EXEC_START"
+  if [ -n "$TRAE_SUBAGENT_PENDING" ]; then
+    sleep 10
+    exit 0
+  fi
+  printf '%s\n' "$TRAE_SUBAGENT_EXEC_DONE"
+  [ -z "$TRAE_SUBAGENT_MARKER" ] || : > "$TRAE_SUBAGENT_MARKER"
+  printf '%s\n' "$TRAE_SUBAGENT_LIFECYCLE"
+  if [ -n "$TRAE_SUBAGENT_WAKEUP" ]; then
+    sleep 0.1
+    printf '%s\n' "$TRAE_SUBAGENT_WAKEUP_THOUGHT"
+    printf '%s\n' "$TRAE_SUBAGENT_WAKEUP_TEXT"
+  fi
+}
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -43,24 +57,18 @@ while IFS= read -r line; do
       fi
       printf '%s\n' "$TRAE_SUBAGENT_ANSWER"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}\n' "$id"
-      if [ -n "$TRAE_SUBAGENT_GATE_FIFO" ]; then
-        read -r _ < "$TRAE_SUBAGENT_GATE_FIFO"
-      else
-        sleep "${TRAE_SUBAGENT_DELAY:-0}"
+      # The late-events gate waits for a request this fixture never sends, so
+      # the child can only appear if the client asks for it. Waiting on stdin
+      # replaces a named pipe: it is portable and the client's close is EOF.
+      if [ -n "$TRAE_SUBAGENT_WAIT_FOR_RELEASE" ]; then
+        continue
       fi
-      printf '%s\n' "$TRAE_SUBAGENT_EXEC_START"
-      if [ -n "$TRAE_SUBAGENT_PENDING" ]; then
-        sleep 10
-        exit 0
-      fi
-      printf '%s\n' "$TRAE_SUBAGENT_EXEC_DONE"
-      [ -z "$TRAE_SUBAGENT_MARKER" ] || : > "$TRAE_SUBAGENT_MARKER"
-      printf '%s\n' "$TRAE_SUBAGENT_LIFECYCLE"
-      if [ -n "$TRAE_SUBAGENT_WAKEUP" ]; then
-        sleep 0.1
-        printf '%s\n' "$TRAE_SUBAGENT_WAKEUP_THOUGHT"
-        printf '%s\n' "$TRAE_SUBAGENT_WAKEUP_TEXT"
-      fi
+      sleep "${TRAE_SUBAGENT_DELAY:-0}"
+      emit_subagent_child
+      exit 0
+      ;;
+    *'"method":"test/subagent_release"'*)
+      emit_subagent_child
       exit 0
       ;;
   esac
@@ -87,19 +95,6 @@ func traecliSubagentFrames() map[string]string {
 
 func traecliSyncSpawnFrame() string {
 	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_main","update":{"sessionUpdate":"tool_call","toolCallId":"call_sync","title":"Spawn sync helper","kind":"think","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Action: spawn_agent\n\nThread: child-1"}}],"rawInput":{"senderThreadId":"ses_main","receiverThreadIds":["child-1"],"runInBackground":false}}}}`
-}
-
-// traecliTestFIFO creates a named pipe the fake traecli blocks on before it
-// emits the child's late events. Blocking on a pipe keeps the fixture free of
-// wall-clock sleeps: the late events can only appear once the test writes to it,
-// which it never does, so a run that ends early proves it did not wait for them.
-func traecliTestFIFO(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "gate.fifo")
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-	return path
 }
 
 func runTraecliSubagentSession(t *testing.T, extraEnv map[string]string, opts ExecOptions, ctx context.Context) (*Session, []Message, Result) {
@@ -296,9 +291,9 @@ func TestTraecliSynchronousSubagentDoesNotExtendTheTurn(t *testing.T) {
 	defer cancel()
 
 	_, messages, result := runTraecliSubagentSession(t, map[string]string{
-		"TRAE_SUBAGENT_SYNC_SPAWN": traecliSyncSpawnFrame(),
-		"TRAE_SUBAGENT_GATE_FIFO":  traecliTestFIFO(t, dir),
-		"TRAE_SUBAGENT_MARKER":     marker,
+		"TRAE_SUBAGENT_SYNC_SPAWN":       traecliSyncSpawnFrame(),
+		"TRAE_SUBAGENT_WAIT_FOR_RELEASE": "1",
+		"TRAE_SUBAGENT_MARKER":           marker,
 	}, ExecOptions{Timeout: 8 * time.Second}, ctx)
 
 	if result.Status != "completed" || result.Output != "main answer" {
@@ -330,10 +325,10 @@ func TestTraecliReplayedSubagentHistoryDoesNotExtendTheTurn(t *testing.T) {
 	defer cancel()
 
 	_, _, result := runTraecliSubagentSession(t, map[string]string{
-		"TRAE_SUBAGENT_HISTORY":      history,
-		"TRAE_SUBAGENT_UNREGISTERED": "1",
-		"TRAE_SUBAGENT_GATE_FIFO":    traecliTestFIFO(t, dir),
-		"TRAE_SUBAGENT_MARKER":       marker,
+		"TRAE_SUBAGENT_HISTORY":          history,
+		"TRAE_SUBAGENT_UNREGISTERED":     "1",
+		"TRAE_SUBAGENT_WAIT_FOR_RELEASE": "1",
+		"TRAE_SUBAGENT_MARKER":           marker,
 	}, ExecOptions{ResumeSessionID: "ses_main", Timeout: 8 * time.Second}, ctx)
 
 	if result.Status != "completed" || result.Output != "main answer" {
