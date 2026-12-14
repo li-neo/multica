@@ -180,7 +180,7 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 	// suppressDeliverable is written and read only on the stdout reader
 	// goroutine, immediately around the frame it classifies.
 	var suppressDeliverable bool
-	subagents := &traecliSubagentTracker{}
+	subagents := newTraecliSubagentTracker()
 
 	promptDone := make(chan hermesPromptResult, 1)
 	activity := make(chan struct{}, 1)
@@ -206,9 +206,17 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 			if msg.Type == MessageToolUse {
 				msg.Tool = kimiToolNameFromTitle(msg.Tool)
 			}
-			// Background child output and the wake-up turn it triggers are
-			// visible on the task stream but never become the main reply.
-			if !suppressDeliverable && !subagents.settled() {
+			// Once the main turn returned and every background child finished,
+			// the agent's own text belongs to the turn a completion woke, not
+			// to this run's transcript. Only the child's exec calls stay
+			// visible; the tracker publishes its lifecycle events directly.
+			if subagents.settled() {
+				if _, class, ok := parseTraecliSubagentCallID(msg.CallID); !ok || class != "exec" {
+					return
+				}
+			}
+			// Background child output never becomes the main reply (AC-7).
+			if !suppressDeliverable {
 				deliverable.observe(msg)
 			}
 			msgStream.send(msg)
@@ -444,11 +452,24 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 				// registered background child to its completion instead of
 				// closing the process under it (FR-1..FR-3).
 				latePrompt := func(pr hermesPromptResult) { c.mergeUsage(pr.usage) }
-				waitForTraecliSubagentCompletion(runCtx, activity, readerDone, promptDone, subagents, latePrompt)
+				// opts.Timeout and cancellation are the real bounds; the
+				// fallback deadline only covers a task configured with no
+				// timeout at all, so a lost completion cannot hang it forever.
+				var fallbackDeadline time.Time
+				if timeout <= 0 {
+					fallbackDeadline = time.Now().Add(traecliSubagentMaxWait)
+				}
+				hitFallback := waitForTraecliSubagentCompletion(runCtx, activity, readerDone, promptDone, subagents, latePrompt, fallbackDeadline)
 				// The completion wakes an extra turn whose text is not the
 				// reply (FR-4, AC-7); the tracker latches that once the last
 				// child finishes.
-				waitForTraecliSubagentSettle(runCtx, activity, readerDone, promptDone, subagents, latePrompt)
+				hitFallback = waitForTraecliSubagentSettle(runCtx, activity, readerDone, promptDone, subagents, latePrompt, fallbackDeadline) || hitFallback
+				if hitFallback {
+					if pending := subagents.pendingIDs(); len(pending) > 0 {
+						b.cfg.Logger.Warn("traecli stopped waiting for background subagents before they finished",
+							"unfinished", len(pending), "wait_limit", traecliSubagentMaxWait.String())
+					}
+				}
 				if runCtx.Err() == context.DeadlineExceeded {
 					finalStatus = "timeout"
 					finalError = fmt.Sprintf("traecli timed out after %s", timeout)
@@ -534,7 +555,7 @@ func (b *traecliBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 		}
 	}()
 
-	return &Session{Messages: msgStream.ch, Result: resCh}, nil
+	return &Session{Messages: msgStream.ch, Result: resCh, ToolActivity: subagents.Activity}, nil
 }
 
 // The ACP reader owns this state. Observe frames before the lossy display stream,
