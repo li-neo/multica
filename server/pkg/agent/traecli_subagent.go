@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/awakeclock"
 )
 
 // traecliSubagentQuietTime is how long the ACP stream must stay silent after
@@ -13,9 +17,16 @@ import (
 // follow-up turn it wakes as finished. The completion notification wakes the
 // main agent, which starts that extra turn after a short lull (~1.8s in the
 // traecli 0.221.0 capture this was built from), so this window is deliberately
-// longer than acpNotificationQuietTime. The run is still bounded by
-// opts.Timeout and the caller's cancellation, never by a second cap.
+// longer than acpNotificationQuietTime. Every stream activity resets it. The
+// run is still bounded by opts.Timeout and the caller's cancellation.
 var traecliSubagentQuietTime = 2 * time.Second
+
+// traecliSubagentMaxWait bounds the wait for background subagents when the
+// task itself has no timeout (opts.Timeout <= 0). It is a safety fallback, not
+// a second business deadline: a configured task timeout and the caller's
+// cancellation remain the primary bounds, and this only covers the timeout=0
+// case where nothing else would end the wait. A package var for tests.
+var traecliSubagentMaxWait = 30 * time.Minute
 
 const (
 	traecliSubagentCallPrefix = "subagent:"
@@ -50,10 +61,11 @@ type traecliSubagentCompletion struct {
 
 // traecliSubagentTracker follows the background subagents traecli announces on
 // the parent ACP stream. traecli exposes them without a separate transport:
-// the spawn is a tool call whose content says `Background: true` and whose
-// rawInput carries the child thread ids, and the child's later work is
-// multiplexed onto the same stream with call ids prefixed
-// `subagent:<childThreadId>:exec:` or `subagent:<childThreadId>:lifecycle:`.
+// the spawn is a tool call that either renders `Background: true`, or carries
+// `rawInput.runInBackground`, or names the child in `_meta.traex.childThreadId`;
+// the child's later work is multiplexed onto the same stream with call ids
+// prefixed `subagent:<childThreadId>:exec:` or
+// `subagent:<childThreadId>:lifecycle:`.
 //
 // Only children registered by a background spawn extend the run. Synchronous
 // subagents, replayed history and frames for unknown thread ids flow through
@@ -67,9 +79,21 @@ type traecliSubagentTracker struct {
 	// arrives once no child is running belongs to the wake-up turn, not to the
 	// main reply.
 	promptReturned bool
-	// settled latches once the main turn returned and every child it registered
-	// had finished. From then on every message is follow-up output.
+	// mainTurnSettled latches once the main turn returned and every child it
+	// registered had finished. From then on every message is follow-up output.
 	mainTurnSettled bool
+	// lastActivity is the awakeclock reading of the last background-subagent
+	// transition. It is published through Session.ToolActivity so the daemon's
+	// idle watchdog budgets a silent child like an in-flight tool.
+	lastActivity atomic.Int64
+}
+
+func newTraecliSubagentTracker() *traecliSubagentTracker {
+	t := &traecliSubagentTracker{}
+	// "No activity yet" must sort before every awakeclock reading, because
+	// those readings may be negative. Zero is not a safe sentinel.
+	t.lastActivity.Store(math.MinInt64)
+	return t
 }
 
 // observeFrame classifies one raw ACP frame for the given session. It returns
@@ -92,6 +116,7 @@ func (t *traecliSubagentTracker) observeFrame(sessionID string, frame map[string
 
 	var update struct {
 		ToolCallID string          `json:"toolCallId"`
+		Status     string          `json:"status"`
 		Content    json.RawMessage `json:"content"`
 		RawInput   map[string]any  `json:"rawInput"`
 		Input      map[string]any  `json:"input"`
@@ -100,7 +125,8 @@ func (t *traecliSubagentTracker) observeFrame(sessionID string, frame map[string
 		Output     json.RawMessage `json:"output"`
 		Meta       struct {
 			Traex struct {
-				Type string `json:"type"`
+				Type          string `json:"type"`
+				ChildThreadID string `json:"childThreadId"`
 			} `json:"traex"`
 			Codex struct {
 				Subagent json.RawMessage `json:"subagent"`
@@ -111,48 +137,66 @@ func (t *traecliSubagentTracker) observeFrame(sessionID string, frame map[string
 		return traecliSubagentObservation{}
 	}
 
-	// A background spawn is the only thing that starts tracking. Its marker
-	// lives in the rendered content; the child ids live in the invocation. A
-	// nested child's own spawn carries the same marker, so registering before
-	// the child-prefix branch also covers delegations one level down.
+	toolFrame := kind == "tool_call" || kind == "tool_call_update"
+	childID, callKind, isChildFrame := parseTraecliSubagentCallID(update.ToolCallID)
+	if isChildFrame && !toolFrame {
+		isChildFrame = false
+	}
+
+	// A background spawn is the only thing that starts tracking, and any of
+	// its three signals is enough: rendered `Background: true`, the
+	// runInBackground input flag, or the child thread id traecli stamps on the
+	// spawn control call. A child-produced frame cannot arrive as a spawn on
+	// the meta signal alone, otherwise a synchronous child would register
+	// itself; its runInBackground input still marks a nested delegation.
 	input := traecliToolCallInput(update.RawInput, update.Input, update.Parameters)
-	if kind == "tool_call" || kind == "tool_call_update" {
-		if childIDs := traecliSpawnChildIDs(extractACPToolCallText(traecliContentBlocks(update.Content)), input); len(childIDs) > 0 {
+	if toolFrame {
+		if childIDs := traecliSpawnChildIDs(
+			extractACPToolCallText(traecliContentBlocks(update.Content)),
+			input,
+			update.Meta.Traex.ChildThreadID,
+			isChildFrame,
+		); len(childIDs) > 0 {
 			t.register(childIDs...)
+			t.touch()
 		}
 	}
 
-	if (kind == "tool_call" || kind == "tool_call_update") && update.ToolCallID != "" {
-		if childID, callKind, ok := parseTraecliSubagentCallID(update.ToolCallID); ok {
-			t.mu.Lock()
-			_, tracked := t.running[childID]
-			t.mu.Unlock()
-			if !tracked {
-				// Unknown thread ids (synchronous subagents, replayed or late
-				// notifications) must not extend the run or taint the deliverable.
-				return traecliSubagentObservation{}
-			}
-			if callKind != "lifecycle" {
-				return traecliSubagentObservation{suppressDeliverable: true}
-			}
-			status, output, ok := traecliSubagentCompletionResult(update.RawOutput, update.Output, extractACPToolCallText(traecliContentBlocks(update.Content)))
-			if !ok {
-				// A lifecycle frame still in flight: the child is not done yet.
-				return traecliSubagentObservation{suppressDeliverable: true}
-			}
-			if !t.complete(childID) {
-				return traecliSubagentObservation{suppressDeliverable: true}
-			}
-			return traecliSubagentObservation{
-				suppressDeliverable: true,
-				completion: &traecliSubagentCompletion{
-					callID:                update.ToolCallID,
-					childID:               childID,
-					status:                status,
-					output:                output,
-					handlerEmittedToolUse: kind == "tool_call" && input != nil,
-				},
-			}
+	if isChildFrame {
+		t.mu.Lock()
+		_, tracked := t.running[childID]
+		t.mu.Unlock()
+		if !tracked {
+			// Unknown thread ids (synchronous subagents, replayed or late
+			// notifications) must not extend the run or taint the deliverable.
+			return traecliSubagentObservation{}
+		}
+		t.touch()
+		if callKind != "lifecycle" {
+			return traecliSubagentObservation{suppressDeliverable: true}
+		}
+		status, output, ok := traecliSubagentCompletionResult(
+			update.Status,
+			update.RawOutput,
+			update.Output,
+			extractACPToolCallText(traecliContentBlocks(update.Content)),
+		)
+		if !ok {
+			// A lifecycle frame still in flight: the child is not done yet.
+			return traecliSubagentObservation{suppressDeliverable: true}
+		}
+		if !t.complete(childID) {
+			return traecliSubagentObservation{suppressDeliverable: true}
+		}
+		return traecliSubagentObservation{
+			suppressDeliverable: true,
+			completion: &traecliSubagentCompletion{
+				callID:                update.ToolCallID,
+				childID:               childID,
+				status:                status,
+				output:                output,
+				handlerEmittedToolUse: kind == "tool_call" && input != nil,
+			},
 		}
 	}
 
@@ -182,6 +226,28 @@ func (t *traecliSubagentTracker) register(childIDs ...string) {
 		t.running[id] = struct{}{}
 		t.order = append(t.order, id)
 	}
+}
+
+// touch records the awakeclock reading of a background-subagent transition.
+func (t *traecliSubagentTracker) touch() {
+	now := int64(awakeclock.Now())
+	for {
+		previous := t.lastActivity.Load()
+		if now <= previous || t.lastActivity.CompareAndSwap(previous, now) {
+			return
+		}
+	}
+}
+
+// Activity reports unfinished background subagents as tools in flight, with
+// the awakeclock reading of the last transition. The daemon's idle watchdog
+// uses it so a long, silent child gets the in-flight tool budget instead of
+// the shorter idle one.
+func (t *traecliSubagentTracker) Activity() (int32, time.Duration) {
+	t.mu.Lock()
+	n := int32(len(t.running))
+	t.mu.Unlock()
+	return n, time.Duration(t.lastActivity.Load())
 }
 
 // complete retires a child and reports whether it was still running.
@@ -269,18 +335,18 @@ func parseTraecliSubagentCallID(callID string) (childID, kind string, ok bool) {
 }
 
 // traecliSpawnChildIDs reports the child thread ids a spawn tool call
-// announces. The content marker is what distinguishes a background delegation
-// from a synchronous one; rawInput.runInBackground is accepted as the same
-// statement when a runtime renders the content differently.
-func traecliSpawnChildIDs(contentText string, input map[string]any) []string {
-	if input == nil {
-		return nil
-	}
+// announces. Any of the three spawn signals is enough: rendered
+// `Background: true`, rawInput.runInBackground, or the spawn's
+// `_meta.traex.childThreadId`. The meta signal is ignored on a child-produced
+// frame (a lifecycle/exec call names its own thread there), where only an
+// explicit nested delegation input can start a new child.
+func traecliSpawnChildIDs(contentText string, input map[string]any, metaChildThreadID string, childFrame bool) []string {
 	background := strings.Contains(contentText, "Background: true")
 	if v, ok := input["runInBackground"].(bool); ok && v {
 		background = true
 	}
-	if !background {
+	metaSignal := metaChildThreadID != "" && !childFrame
+	if !background && !metaSignal {
 		return nil
 	}
 	var ids []string
@@ -304,6 +370,9 @@ func traecliSpawnChildIDs(contentText string, input map[string]any) []string {
 			}
 		}
 	}
+	if metaSignal {
+		ids = append(ids, metaChildThreadID)
+	}
 	return ids
 }
 
@@ -319,25 +388,43 @@ func traecliSubagentMeta(traexType string, codexSubagent json.RawMessage) bool {
 	return len(codexSubagent) > 0 && string(codexSubagent) != "null"
 }
 
+// traecliSubagentTerminalStatus is the lifecycle outcome that ends a child.
+// traecli reports both a completed and a failed background subagent on the
+// same lifecycle call.
+func traecliSubagentTerminalStatus(status string) bool {
+	return status == "completed" || status == "failed"
+}
+
 // traecliSubagentCompletionResult reads the terminal state out of a lifecycle
 // frame. The captured shape puts it in rawOutput as
-// `{"type":"subagent_completion","status":"completed",...}`; content text is
-// accepted as a fallback for a runtime that renders it instead.
-func traecliSubagentCompletionResult(rawOutput, output json.RawMessage, contentText string) (status, text string, ok bool) {
+// `{"type":"subagent_completion","status":"completed",...}`; the call's own
+// status (completed or failed) and rendered content text are accepted as
+// fallbacks for a runtime that reports it there instead.
+func traecliSubagentCompletionResult(callStatus string, rawOutput, output json.RawMessage, contentText string) (status, text string, ok bool) {
+	rawText := ""
 	for _, raw := range []json.RawMessage{rawOutput, output} {
 		if len(raw) == 0 || string(raw) == "null" {
 			continue
+		}
+		if rawText == "" {
+			rawText = strings.TrimSpace(string(raw))
 		}
 		var obj struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
 		}
-		if err := json.Unmarshal(raw, &obj); err == nil && obj.Type == "subagent_completion" && obj.Status != "" {
+		if err := json.Unmarshal(raw, &obj); err == nil && obj.Type == "subagent_completion" && traecliSubagentTerminalStatus(obj.Status) {
 			return obj.Status, strings.TrimSpace(string(raw)), true
 		}
 	}
+	if traecliSubagentTerminalStatus(callStatus) {
+		if rawText == "" {
+			rawText = strings.TrimSpace(contentText)
+		}
+		return callStatus, rawText, true
+	}
 	if strings.Contains(contentText, "subagent_completion") {
-		for _, candidate := range []string{"completed", "failed", "cancelled", "canceled", "aborted", "timeout", "error"} {
+		for _, candidate := range []string{"completed", "failed"} {
 			if strings.Contains(contentText, `"status":"`+candidate+`"`) || strings.Contains(contentText, `"status": "`+candidate+`"`) {
 				return candidate, strings.TrimSpace(contentText), true
 			}
@@ -399,11 +486,27 @@ func traecliAppendPendingSubagents(errText string, pending []string) string {
 	return errText + "; background subagents still running: " + strings.Join(pending, ", ")
 }
 
+// traecliSubagentDeadlineC returns a channel that fires once the fallback
+// deadline passes. A zero deadline means a configured task timeout already
+// bounds the run, so the nil channel never fires.
+func traecliSubagentDeadlineC(deadline time.Time) (<-chan time.Time, func()) {
+	if deadline.IsZero() {
+		return nil, func() {}
+	}
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		remaining = 0
+	}
+	timer := time.NewTimer(remaining)
+	return timer.C, func() { timer.Stop() }
+}
+
 // waitForTraecliSubagentCompletion blocks until every registered background
-// child has reported completion. It is bounded only by the run context (the
-// task timeout or a cancellation), never by the short reader-drain window, so
-// a long-running child is followed to its real end. Later prompt results are
-// merged as they arrive so a follow-up turn's token usage is not lost.
+// child has reported completion. It is bounded by the run context (the task
+// timeout or a cancellation) and, only when the task has no timeout, by the
+// fallback deadline. It reports whether the fallback deadline ended the wait.
+// Later prompt results are merged as they arrive so a follow-up turn's token
+// usage is not lost.
 func waitForTraecliSubagentCompletion(
 	ctx context.Context,
 	activity <-chan struct{},
@@ -411,7 +514,10 @@ func waitForTraecliSubagentCompletion(
 	promptDone <-chan hermesPromptResult,
 	tracker *traecliSubagentTracker,
 	onLatePrompt func(hermesPromptResult),
-) {
+	deadline time.Time,
+) (hitDeadline bool) {
+	limitC, stopLimit := traecliSubagentDeadlineC(deadline)
+	defer stopLimit()
 	for tracker.hasPending() {
 		select {
 		case <-activity:
@@ -420,18 +526,22 @@ func waitForTraecliSubagentCompletion(
 				onLatePrompt(pr)
 			}
 		case <-readerDone:
-			return
+			return false
 		case <-ctx.Done():
-			return
+			return false
+		case <-limitC:
+			return true
 		}
 	}
+	return false
 }
 
 // waitForTraecliSubagentSettle follows the extra turn a completion wakes. The
 // main agent runs it without a session/prompt of its own, so the only boundary
 // is silence: the run ends after the stream has been quiet for
-// traecliSubagentQuietTime. A follow-up turn that delegates again puts a new
-// child in the tracker and the wait extends over it too.
+// traecliSubagentQuietTime, resetting on any activity. A follow-up turn that
+// delegates again puts a new child in the tracker and the wait extends over it
+// too. It reports whether the fallback deadline ended the wait.
 func waitForTraecliSubagentSettle(
 	ctx context.Context,
 	activity <-chan struct{},
@@ -439,7 +549,10 @@ func waitForTraecliSubagentSettle(
 	promptDone <-chan hermesPromptResult,
 	tracker *traecliSubagentTracker,
 	onLatePrompt func(hermesPromptResult),
-) {
+	deadline time.Time,
+) (hitDeadline bool) {
+	limitC, stopLimit := traecliSubagentDeadlineC(deadline)
+	defer stopLimit()
 	timer := time.NewTimer(traecliSubagentQuietTime)
 	defer timer.Stop()
 	reset := func() {
@@ -462,9 +575,11 @@ func waitForTraecliSubagentSettle(
 					onLatePrompt(pr)
 				}
 			case <-readerDone:
-				return
+				return false
 			case <-ctx.Done():
-				return
+				return false
+			case <-limitC:
+				return true
 			}
 			continue
 		}
@@ -477,11 +592,13 @@ func waitForTraecliSubagentSettle(
 			}
 			reset()
 		case <-timer.C:
-			return
+			return false
 		case <-readerDone:
-			return
+			return false
 		case <-ctx.Done():
-			return
+			return false
+		case <-limitC:
+			return true
 		}
 	}
 }

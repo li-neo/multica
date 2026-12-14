@@ -76,11 +76,15 @@ done
 `
 }
 
+// traecliSubagentUpdateFrame wraps one session/update body in the frame shape
+// traecli emits for the main session.
+func traecliSubagentUpdateFrame(body string) string {
+	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_main","update":` + body + `}}`
+}
+
 // traecliSubagentFrames renders the captured frame shapes as single lines.
 func traecliSubagentFrames() map[string]string {
-	update := func(body string) string {
-		return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_main","update":` + body + `}}`
-	}
+	update := traecliSubagentUpdateFrame
 	return map[string]string{
 		"TRAE_SUBAGENT_THOUGHT":        update(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"let me delegate this"}}`),
 		"TRAE_SUBAGENT_SPAWN":          update(`{"sessionUpdate":"tool_call","toolCallId":"call_spawn","title":"Spawn background sleeper","kind":"think","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Action: spawn_agent\n\nThread: child-1\n\nBackground: true\n\nPrompt:\nsleep 75"}}],"rawInput":{"senderThreadId":"ses_main","receiverThreadIds":["child-1"],"runInBackground":true},"_meta":{"traex":{"type":"subagent_control","action":"spawn_agent","childThreadId":"child-1"}}}`),
@@ -91,6 +95,18 @@ func traecliSubagentFrames() map[string]string {
 		"TRAE_SUBAGENT_WAKEUP_THOUGHT": update(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"the background agent finished"}}`),
 		"TRAE_SUBAGENT_WAKEUP_TEXT":    update(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wakeup tail"}}`),
 	}
+}
+
+// traecliMetaSpawnFrame announces a background child only through
+// _meta.traex.childThreadId: no rendered Background marker and no
+// runInBackground input flag.
+func traecliMetaSpawnFrame() string {
+	return traecliSubagentUpdateFrame(`{"sessionUpdate":"tool_call","toolCallId":"call_meta_spawn","title":"Spawn worker","kind":"think","status":"in_progress","rawInput":{},"_meta":{"traex":{"type":"subagent_control","childThreadId":"child-1"}}}`)
+}
+
+// traecliFailedLifecycleFrame is a background child that finished by failing.
+func traecliFailedLifecycleFrame() string {
+	return traecliSubagentUpdateFrame(`{"sessionUpdate":"tool_call","toolCallId":"subagent:child-1:lifecycle:turn-1","title":"Background subagent","kind":"think","status":"failed","rawOutput":{"type":"subagent_completion","status":"failed","turnId":"turn-1"},"_meta":{"traex":{"type":"subagent_child","childThreadId":"child-1"}}}`)
 }
 
 func traecliSyncSpawnFrame() string {
@@ -173,8 +189,9 @@ func TestTraecliFollowsBackgroundSubagentToCompletion(t *testing.T) {
 }
 
 // TestTraecliBackgroundSubagentOutputStaysMainTurnAnswer pins FR-4/AC-7: the
-// completion wakes the main agent for an extra turn, and neither that text nor
-// the child's events may replace the main turn's reply in Result.Output.
+// completion wakes the main agent for an extra turn. That turn's text must not
+// replace the main reply in Result.Output and must not enter the transcript,
+// while the child's exec and lifecycle events stay visible.
 func TestTraecliBackgroundSubagentOutputStaysMainTurnAnswer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -193,14 +210,23 @@ func TestTraecliBackgroundSubagentOutputStaysMainTurnAnswer(t *testing.T) {
 	if strings.Contains(result.Output, "wakeup tail") {
 		t.Fatalf("wake-up turn text leaked into Result.Output: %q", result.Output)
 	}
-	var sawWakeup bool
+	var sawWakeupText, sawExec, sawCompletion bool
 	for _, msg := range messages {
 		if msg.Type == MessageText && strings.Contains(msg.Content, "wakeup tail") {
-			sawWakeup = true
+			sawWakeupText = true
+		}
+		if msg.Type == MessageToolUse && msg.CallID == "subagent:child-1:exec:call_exec" {
+			sawExec = true
+		}
+		if msg.Type == MessageToolResult && msg.CallID == "subagent:child-1:lifecycle:turn-1" {
+			sawCompletion = true
 		}
 	}
-	if !sawWakeup {
-		t.Error("wake-up turn text must still be visible on the task message stream")
+	if sawWakeupText {
+		t.Error("wake-up turn text must not enter the task transcript")
+	}
+	if !sawExec || !sawCompletion {
+		t.Errorf("child exec and lifecycle events must stay visible: exec=%t completion=%t", sawExec, sawCompletion)
 	}
 }
 
@@ -449,4 +475,204 @@ func TestTraecliSubagentTrackerClassifiesFrames(t *testing.T) {
 			t.Fatal("main-thread text must keep feeding the deliverable")
 		}
 	})
+
+	t.Run("meta child thread id alone registers", func(t *testing.T) {
+		var tracker traecliSubagentTracker
+		tracker.observeFrame("ses_main", decode(traecliMetaSpawnFrame()))
+		if got := tracker.pendingIDs(); len(got) != 1 || got[0] != "child-1" {
+			t.Fatalf("pending = %v, want [child-1] from _meta.traex.childThreadId", got)
+		}
+	})
+
+	t.Run("a child frame's own meta does not register it", func(t *testing.T) {
+		var tracker traecliSubagentTracker
+		// The captured exec frame names its own thread in _meta; that must not
+		// turn an unregistered (synchronous) child into a tracked one.
+		tracker.observeFrame("ses_main", decode(frames["TRAE_SUBAGENT_EXEC_START"]))
+		if tracker.everRegistered() || tracker.hasPending() {
+			t.Fatalf("a child frame registered itself: pending=%v", tracker.pendingIDs())
+		}
+	})
+
+	t.Run("failed lifecycle completes a registered child", func(t *testing.T) {
+		var tracker traecliSubagentTracker
+		tracker.observeFrame("ses_main", decode(frames["TRAE_SUBAGENT_SPAWN"]))
+		obs := tracker.observeFrame("ses_main", decode(traecliFailedLifecycleFrame()))
+		if obs.completion == nil || obs.completion.status != "failed" {
+			t.Fatalf("failed lifecycle observation = %+v, want a failed completion", obs)
+		}
+		if tracker.hasPending() {
+			t.Fatalf("child still pending after a failed lifecycle: %v", tracker.pendingIDs())
+		}
+	})
+
+	t.Run("activity reports unfinished children and their last transition", func(t *testing.T) {
+		tracker := newTraecliSubagentTracker()
+		if count, at := tracker.Activity(); count != 0 || at != time.Duration(-1<<63) {
+			t.Fatalf("initial activity = (%d, %v), want (0, no reading)", count, at)
+		}
+		tracker.observeFrame("ses_main", decode(frames["TRAE_SUBAGENT_SPAWN"]))
+		count, at := tracker.Activity()
+		if count != 1 || at <= 0 {
+			t.Fatalf("activity after spawn = (%d, %v), want (1, an awakeclock reading)", count, at)
+		}
+		tracker.observeFrame("ses_main", decode(frames["TRAE_SUBAGENT_EXEC_START"]))
+		count, next := tracker.Activity()
+		if count != 1 || next < at {
+			t.Fatalf("activity after exec = (%d, %v), want count 1 and a non-decreasing reading", count, next)
+		}
+		tracker.observeFrame("ses_main", decode(frames["TRAE_SUBAGENT_LIFECYCLE"]))
+		count, after := tracker.Activity()
+		if count != 0 || after < next {
+			t.Fatalf("activity after lifecycle = (%d, %v), want count 0 and a non-decreasing reading", count, after)
+		}
+	})
+}
+
+// TestTraecliMetaChildThreadIDSpawnRegisters covers the third spawn signal:
+// a spawn call that names the child only in _meta.traex.childThreadId, with no
+// rendered Background marker and no runInBackground input, still extends the
+// run to the child's lifecycle.
+func TestTraecliMetaChildThreadIDSpawnRegisters(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "lifecycle-emitted")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, messages, result := runTraecliSubagentSession(t, map[string]string{
+		"TRAE_SUBAGENT_SPAWN":  traecliMetaSpawnFrame(),
+		"TRAE_SUBAGENT_MARKER": marker,
+	}, ExecOptions{Timeout: 8 * time.Second}, ctx)
+
+	if result.Status != "completed" || result.Output != "main answer" {
+		t.Fatalf("status = %q output = %q (error = %q)", result.Status, result.Output, result.Error)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a meta-only spawn did not keep the run open for the child: %v", err)
+	}
+	var sawCompletion bool
+	for _, msg := range messages {
+		if msg.Type == MessageToolResult && msg.CallID == "subagent:child-1:lifecycle:turn-1" {
+			sawCompletion = true
+		}
+	}
+	if !sawCompletion {
+		t.Fatal("child completion missing from the task stream")
+	}
+}
+
+// TestTraecliFailedLifecycleCompletes covers a child that finished by failing:
+// its lifecycle ends the wait like a completed one and is reported as failed.
+func TestTraecliFailedLifecycleCompletes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "lifecycle-emitted")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, messages, result := runTraecliSubagentSession(t, map[string]string{
+		"TRAE_SUBAGENT_LIFECYCLE": traecliFailedLifecycleFrame(),
+		"TRAE_SUBAGENT_MARKER":    marker,
+	}, ExecOptions{Timeout: 8 * time.Second}, ctx)
+
+	if result.Status != "completed" || result.Output != "main answer" {
+		t.Fatalf("status = %q output = %q (error = %q)", result.Status, result.Output, result.Error)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a failed lifecycle did not end the wait: %v", err)
+	}
+	var completionStatus string
+	for _, msg := range messages {
+		if msg.Type == MessageToolResult && msg.CallID == "subagent:child-1:lifecycle:turn-1" {
+			completionStatus = msg.Status
+		}
+	}
+	if completionStatus != "failed" {
+		t.Fatalf("completion status = %q, want failed", completionStatus)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("run waited %v for a child that reported failure", elapsed)
+	}
+}
+
+// TestTraecliSubagentWaitFallbackIsBounded pins the timeout=0 fallback: with no
+// task timeout, a child that never completes must not hang the run past
+// traecliSubagentMaxWait. Not parallel: the limit is package-wide.
+func TestTraecliSubagentWaitFallbackIsBounded(t *testing.T) {
+	old := traecliSubagentMaxWait
+	traecliSubagentMaxWait = 300 * time.Millisecond
+	t.Cleanup(func() { traecliSubagentMaxWait = old })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, _, result := runTraecliSubagentSession(t, map[string]string{
+		"TRAE_SUBAGENT_PENDING": "1",
+	}, ExecOptions{}, ctx)
+
+	if result.Status != "completed" || result.Output != "main answer" {
+		t.Fatalf("fallback changed the run outcome: status = %q output = %q (error = %q)", result.Status, result.Output, result.Error)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("run waited %v for a stalled child with no task timeout", elapsed)
+	}
+}
+
+// TestTraecliSessionReportsSubagentToolActivity pins Session.ToolActivity: an
+// unfinished background child is reported as a tool in flight with a real
+// awakeclock reading, so the daemon's idle watchdog budgets its silence.
+func TestTraecliSessionReportsSubagentToolActivity(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fakePath := filepath.Join(dir, "traecli")
+	writeTestExecutable(t, fakePath, []byte(fakeTraecliSubagentScript()))
+	env := traecliSubagentFrames()
+	env["TRAE_SUBAGENT_PENDING"] = "1"
+
+	backend, err := New("traecli", Config{ExecutablePath: fakePath, Logger: slog.Default(), Env: env})
+	if err != nil {
+		t.Fatalf("new traecli backend: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session, err := backend.Execute(ctx, "task", ExecOptions{Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if session.ToolActivity == nil {
+		t.Fatal("traecli must publish subagent tool activity")
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+
+	deadline := time.After(5 * time.Second)
+	var count int32
+	var at time.Duration
+	for {
+		count, at = session.ToolActivity()
+		if count > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("ToolActivity never reported the unfinished child (last count=%d)", count)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if count != 1 {
+		t.Fatalf("in-flight tool count = %d, want 1", count)
+	}
+	if at <= 0 {
+		t.Fatalf("last activity = %v, want an awakeclock reading", at)
+	}
+	cancel()
+	result := <-session.Result
+	if result.Status != "aborted" {
+		t.Fatalf("status = %q, want aborted (error = %q)", result.Status, result.Error)
+	}
 }
