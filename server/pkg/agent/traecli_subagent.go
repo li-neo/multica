@@ -335,20 +335,22 @@ func parseTraecliSubagentCallID(callID string) (childID, kind string, ok bool) {
 }
 
 // traecliSpawnChildIDs reports the child thread ids a spawn tool call
-// announces. Any of the three spawn signals is enough: rendered
-// `Background: true`, rawInput.runInBackground, or the spawn's
-// `_meta.traex.childThreadId`. The meta signal is ignored on a child-produced
-// frame (a lifecycle/exec call names its own thread there), where only an
-// explicit nested delegation input can start a new child.
+// announces. A spawn must be a background one: rendered `Background: true` or
+// rawInput.runInBackground. `_meta.traex.childThreadId` only supplements that
+// spawn when the input omits the ids; it is never a spawn signal on its own,
+// because a synchronous spawn control call can carry the same field and a
+// synchronous child does not promise a lifecycle call. A child-produced frame
+// never contributes its own meta either, so an unregistered child cannot
+// register itself.
 func traecliSpawnChildIDs(contentText string, input map[string]any, metaChildThreadID string, childFrame bool) []string {
 	background := strings.Contains(contentText, "Background: true")
 	if v, ok := input["runInBackground"].(bool); ok && v {
 		background = true
 	}
-	metaSignal := metaChildThreadID != "" && !childFrame
-	if !background && !metaSignal {
+	if !background {
 		return nil
 	}
+	metaSupplement := metaChildThreadID != "" && !childFrame
 	var ids []string
 	switch v := input["receiverThreadIds"].(type) {
 	case []any:
@@ -370,7 +372,7 @@ func traecliSpawnChildIDs(contentText string, input map[string]any, metaChildThr
 			}
 		}
 	}
-	if metaSignal {
+	if metaSupplement {
 		ids = append(ids, metaChildThreadID)
 	}
 	return ids

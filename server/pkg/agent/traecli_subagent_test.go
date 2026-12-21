@@ -97,11 +97,17 @@ func traecliSubagentFrames() map[string]string {
 	}
 }
 
-// traecliMetaSpawnFrame announces a background child only through
-// _meta.traex.childThreadId: no rendered Background marker and no
-// runInBackground input flag.
+// traecliMetaSpawnFrame is a background spawn whose input carries no
+// receiverThreadIds: the child is named only in _meta.traex.childThreadId.
 func traecliMetaSpawnFrame() string {
-	return traecliSubagentUpdateFrame(`{"sessionUpdate":"tool_call","toolCallId":"call_meta_spawn","title":"Spawn worker","kind":"think","status":"in_progress","rawInput":{},"_meta":{"traex":{"type":"subagent_control","childThreadId":"child-1"}}}`)
+	return traecliSubagentUpdateFrame(`{"sessionUpdate":"tool_call","toolCallId":"call_meta_spawn","title":"Spawn worker","kind":"think","status":"in_progress","rawInput":{"runInBackground":true},"_meta":{"traex":{"type":"subagent_control","childThreadId":"child-1"}}}`)
+}
+
+// traecliForegroundMetaSpawnFrame is a synchronous spawn control call: it
+// carries _meta.traex.childThreadId but is neither rendered as
+// `Background: true` nor flagged runInBackground, so it must not register.
+func traecliForegroundMetaSpawnFrame() string {
+	return traecliSubagentUpdateFrame(`{"sessionUpdate":"tool_call","toolCallId":"call_fg_spawn","title":"Spawn sync helper","kind":"think","status":"in_progress","rawInput":{"runInBackground":false},"_meta":{"traex":{"type":"subagent_control","childThreadId":"child-1"}}}`)
 }
 
 // traecliFailedLifecycleFrame is a background child that finished by failing.
@@ -476,11 +482,19 @@ func TestTraecliSubagentTrackerClassifiesFrames(t *testing.T) {
 		}
 	})
 
-	t.Run("meta child thread id alone registers", func(t *testing.T) {
+	t.Run("meta supplements a background spawn without receiver ids", func(t *testing.T) {
 		var tracker traecliSubagentTracker
 		tracker.observeFrame("ses_main", decode(traecliMetaSpawnFrame()))
 		if got := tracker.pendingIDs(); len(got) != 1 || got[0] != "child-1" {
-			t.Fatalf("pending = %v, want [child-1] from _meta.traex.childThreadId", got)
+			t.Fatalf("pending = %v, want [child-1] from the background spawn's meta", got)
+		}
+	})
+
+	t.Run("a foreground spawn's meta does not register", func(t *testing.T) {
+		var tracker traecliSubagentTracker
+		tracker.observeFrame("ses_main", decode(traecliForegroundMetaSpawnFrame()))
+		if tracker.everRegistered() || tracker.hasPending() {
+			t.Fatalf("a foreground spawn registered from meta alone: pending=%v", tracker.pendingIDs())
 		}
 	})
 
@@ -529,10 +543,10 @@ func TestTraecliSubagentTrackerClassifiesFrames(t *testing.T) {
 	})
 }
 
-// TestTraecliMetaChildThreadIDSpawnRegisters covers the third spawn signal:
-// a spawn call that names the child only in _meta.traex.childThreadId, with no
-// rendered Background marker and no runInBackground input, still extends the
-// run to the child's lifecycle.
+// TestTraecliMetaChildThreadIDSpawnRegisters covers the meta supplement: a
+// background spawn (runInBackground=true) that names the child only in
+// _meta.traex.childThreadId, with no receiverThreadIds, still extends the run
+// to the child's lifecycle.
 func TestTraecliMetaChildThreadIDSpawnRegisters(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -549,7 +563,7 @@ func TestTraecliMetaChildThreadIDSpawnRegisters(t *testing.T) {
 		t.Fatalf("status = %q output = %q (error = %q)", result.Status, result.Output, result.Error)
 	}
 	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("a meta-only spawn did not keep the run open for the child: %v", err)
+		t.Fatalf("a background spawn with only its meta child id did not keep the run open: %v", err)
 	}
 	var sawCompletion bool
 	for _, msg := range messages {
@@ -674,5 +688,40 @@ func TestTraecliSessionReportsSubagentToolActivity(t *testing.T) {
 	result := <-session.Result
 	if result.Status != "aborted" {
 		t.Fatalf("status = %q, want aborted (error = %q)", result.Status, result.Error)
+	}
+}
+
+// TestTraecliForegroundSpawnWithMetaDoesNotRegister pins the negative side of
+// the meta supplement: a synchronous spawn control call that carries
+// _meta.traex.childThreadId but is not a background spawn must not register a
+// child, so the run finishes normally instead of waiting for a lifecycle a
+// synchronous child never sends.
+func TestTraecliForegroundSpawnWithMetaDoesNotRegister(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "lifecycle-emitted")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, messages, result := runTraecliSubagentSession(t, map[string]string{
+		"TRAE_SUBAGENT_SPAWN":            traecliForegroundMetaSpawnFrame(),
+		"TRAE_SUBAGENT_WAIT_FOR_RELEASE": "1",
+		"TRAE_SUBAGENT_MARKER":           marker,
+	}, ExecOptions{Timeout: 8 * time.Second}, ctx)
+
+	if result.Status != "completed" || result.Output != "main answer" {
+		t.Fatalf("status = %q output = %q (error = %q)", result.Status, result.Output, result.Error)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a foreground spawn extended the turn")
+	}
+	for _, msg := range messages {
+		if strings.HasPrefix(msg.CallID, "subagent:child-1:") {
+			t.Fatalf("unregistered foreground child events must not surface: %+v", msg)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("turn waited %v for a foreground spawn", elapsed)
 	}
 }
